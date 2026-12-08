@@ -132,7 +132,7 @@ export function Conversation({ chat, intro, suggestions, ...view }: Conversation
         {chat.turns.map((turn, index) => (
           <li key={index} className="aic-turn">
             <Question text={turn.question} attachments={turn.attachments} unread={turn.unread} />
-            <TurnBody turn={turn} view={view} stopped={chat.stopped.includes(index)} linkAllowed={chat.linkAllowed}
+            <TurnBody turn={turn} view={view} stopped={Boolean(turn.stopped)} linkAllowed={chat.linkAllowed}
               live={chat.busy && index === chat.turns.length - 1} attachments={attachments[index]} />
           </li>
         ))}

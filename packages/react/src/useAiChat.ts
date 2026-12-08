@@ -45,6 +45,9 @@ export interface ChatTurn {
   // The guard stopped the question before it left the page, or the answer as it came; `answer` then
   // holds the site's safe answer.
   blocked?: 'question' | 'answer';
+  // The answer was stopped before its end, by `stop` or by a question sent while it ran; `answer` keeps the
+  // words written until then.
+  stopped?: boolean;
 }
 
 export interface UseAiChatOptions {
@@ -65,6 +68,8 @@ function updateLast(turns: ChatTurn[], change: (turn: ChatTurn) => ChatTurn): Ch
 // The writes of one question's run. A run that was stopped, by `stop`, by `reset` or by a question sent while it
 // ran, writes nothing more: the last turn may by then be another question's, and a session may end a stopped
 // answer with the text it had in place of an error. The transcript keeps the exchanges of the runs that ended.
+// The run flags its turn as stopped the moment it stops, when that turn is still the last: a question sent while
+// it ran stops it before adding its own turn.
 interface RunWrites {
   updateTurn: (change: (turn: ChatTurn) => ChatTurn) => void;
   keep: (messages: ChatMessage[]) => void;
@@ -73,6 +78,9 @@ interface RunWrites {
 function runWrites(
   signal: AbortSignal, setTurns: Dispatch<SetStateAction<ChatTurn[]>>, transcript: RefObject<ChatMessage[]>,
 ): RunWrites {
+  signal.addEventListener('abort', () => {
+    setTurns((current) => updateLast(current, (turn) => ({ ...turn, stopped: true })));
+  }, { once: true });
   return {
     updateTurn: (change) => {
       if (!signal.aborted) {
@@ -191,9 +199,12 @@ async function askedMessage(
   return { role: 'user', content: [...text, ...parts] };
 }
 
-// Sends one question and writes its outcome: the answer, the guard's safe answer, or the failure.
+// Sends one question and writes its outcome: the answer, the guard's safe answer, or the failure. A question sent
+// while an answer runs, as from a module's `ask` handle, stops that answer as `stop` does: it would otherwise go on
+// writing into the new question's turn, and join the transcript after it once it ends.
 async function sendQuestion(question: AskedQuestion, context: SendContext): Promise<void> {
   const { connection, guard, tools, transcript, abort, setTurns, setFailure, setBusy, copy, failures } = context;
+  abort.current?.abort();
   const controller = new AbortController();
   const { signal } = controller;
   abort.current = controller;
@@ -217,8 +228,10 @@ async function sendQuestion(question: AskedQuestion, context: SendContext): Prom
       setFailure(answerFailure(reason, connection, failures));
     }
   } finally {
-    // A question sent after a stop has taken over; its own end clears `busy`.
+    // A question sent after a stop has taken over; its own end clears `busy`. A run that ended is no longer
+    // the one `stop` or the next question stops.
     if (abort.current === controller) {
+      abort.current = null;
       setBusy(false);
     }
   }
@@ -262,11 +275,12 @@ export function useAiChat({ system, tools, guards }: UseAiChatOptions) {
     setFailure(null);
   }, [system]);
 
-  // Takes back the last turn when it failed with nothing to show, so asking it again does not repeat it.
+  // Takes back the last turn when it failed before any text of its answer, so asking it again does not repeat it.
+  // The tool cards it shows go with it, since the question asked again runs its tools again.
   const dropFailedTurn = useCallback(() => {
     setTurns((current) => {
       const last = current.at(-1);
-      return last && !last.answer && last.tools.length === 0 ? current.slice(0, -1) : current;
+      return last && !last.answer ? current.slice(0, -1) : current;
     });
     setFailure(null);
   }, []);

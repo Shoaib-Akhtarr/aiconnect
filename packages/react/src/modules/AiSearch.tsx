@@ -38,7 +38,7 @@ function SearchResult(view: TurnView & { chat: ModuleChat }) {
   return (
     <div className="aic-search-result" role="region" aria-live="polite" aria-busy={chat.busy}>
       {turn ? (
-        <TurnBody turn={turn} view={view} live={chat.busy} stopped={chat.stopped.includes(chat.turns.length - 1)}
+        <TurnBody turn={turn} view={view} live={chat.busy} stopped={Boolean(turn.stopped)}
           linkAllowed={chat.linkAllowed} attachments={turn.attachments ?? []} />
       ) : <ConnectStep pending compact />}
       {chat.error ? (

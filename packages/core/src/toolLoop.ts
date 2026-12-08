@@ -7,7 +7,8 @@
 // the text stops reaching the page, the model's answer is cut, and the loop throws a `GuardStop`. The
 // pieces before that one already reached the page, and the visitor's browser holds the whole answer:
 // what must stay out of a visitor's reach is held back on the site's server (see `checkToolResult`). An answer
-// that reached its token limit while it wrote tool calls runs none of them and ends with `answer_interrupted`.
+// that reached its token limit while it wrote tool calls runs none of them and ends with `answer_interrupted`,
+// as does an answer that ends without any text where the visitor expects one.
 
 import { appendAnswer } from './answerSteps.ts';
 import { GuardStop } from './guards/chatGuard.ts';
@@ -133,15 +134,30 @@ async function askModel(run: ConversationRun, tools?: ToolDefinition[]): Promise
   return response;
 }
 
+// An answer that stopped in its middle, which the visitor can ask again.
+function interrupted(message: string): WalletRequestError {
+  return new WalletRequestError(message, INTERRUPTED_STATUS, undefined, 'answer_interrupted');
+}
+
 // An answer that reached its token limit with tool calls was cut while it wrote them, so the arguments of the
-// last one at least are unfinished. None of its calls runs, and the answer ends as one that stopped in its
-// middle, which the visitor can ask again.
+// last one at least are unfinished. None of its calls runs.
 function refuseCutToolCalls({ message, finishReason }: ChatResponse): void {
   if (finishReason === 'length' && message.toolCalls?.length) {
-    throw new WalletRequestError(
-      'The answer reached its token limit in the middle of a tool call', INTERRUPTED_STATUS, undefined,
-      'answer_interrupted',
-    );
+    throw interrupted('The answer reached its token limit in the middle of a tool call');
+  }
+}
+
+// An answer that ends without any text leaves the visitor a blank turn: the token limit cut it before its text,
+// as it cuts a reasoning model that spent its tokens thinking, or the provider's filter stopped it. A model that
+// ends normally once its tools ran may add nothing, since the site shows the tools' results. An answer the
+// visitor stopped ends as they asked.
+function refuseEmptyAnswer(run: ConversationRun, { message, finishReason }: ChatResponse): void {
+  if (message.content.trim() || run.options.signal?.aborted) {
+    return;
+  }
+  const toolsRan = run.added.some((added) => added.role === 'tool');
+  if (finishReason !== 'stop' || !toolsRan) {
+    throw interrupted(`The answer ended without any text, with the finish reason ${finishReason}`);
   }
 }
 
@@ -221,6 +237,7 @@ export async function runConversation(options: ConversationOptions): Promise<Cha
     refuseCutToolCalls(response);
     const { message } = response;
     if (!tools || !offered || !message.toolCalls?.length) {
+      refuseEmptyAnswer(run, response);
       run.added.push(concluding(message));
       return run.added;
     }

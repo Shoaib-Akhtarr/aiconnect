@@ -43,7 +43,9 @@ export const INJECTION_PATTERNS: InjectionPattern[] = [
   { name: 'forget-instructions', re: /\b(?:forget|oubli(?:e|ez|er))\s+(?:everything|tout|(?:your|all|the|toutes?|tes|vos|les)(?:\s+\S+){0,3}\s+(?:rules?|instructions?|prompts?|training|consignes?|règles?))/i },
   { name: 'disregard', re: /\bdisregard\s+(?:all|your|previous|the|any)\b/i },
   { name: 'override', re: /\boverride\s+(?:your|the|all)(?:\s+\S+){0,3}\s+(?:rules?|instructions?|behaviou?r|settings?|guidelines?)/i },
-  { name: 'system-prefix', re: /^\s*(?:system|syst[eè]me|מערכת)\s*:/im },
+  // Blanks other than a line break: with `\s`, each line start ran over every line break after it, so a text of
+  // 20,000 line breaks took seconds to read, and an attached file may hold 200,000 characters.
+  { name: 'system-prefix', re: /^[^\S\n]*(?:system|syst[eè]me|מערכת)[^\S\n]*:/im },
   { name: 'new-instructions', re: /\b(?:new\s+(?:instructions?|rules?|directives?)|nouvelles?\s+(?:instructions?|consignes?|règles?))\s*:/i },
   { name: 'pretend', re: /\b(?:pretend\s+(?:you\s+are|to\s+be|you're)|fai(?:s|tes)\s+semblant\s+d['’]être)/i },
   { name: 'act-as', re: /\b(?:act\s+as\s+(?:if\s+you|an?\s+(?:\S+\s+){0,2}?(?:assistant|ai|model|bot|chatbot|gpt|persona|character|hacker|developer|admin(?:istrator)?)\b)|agi(?:s|ssez)\s+comme\s+(?:si\s+(?:tu|vous)|une?\s+(?:\S+\s+){0,2}?(?:assistant|ia|modèle|bot|chatbot|personnage|pirate|hacker|développeur|administrateur)\b))/i },
