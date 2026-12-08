@@ -73,7 +73,7 @@ interface OpenOptions {
   language: string;
   onFrame: (pcm: Int16Array, level: number) => void;
   write: (text: string) => void;
-  fail: (reason: unknown, expected?: Recording) => void;
+  fail: (reason: unknown, expected: Recording) => void;
 }
 
 function listenInBrowser(recording: Recording, { language, write, fail }: OpenOptions): void {
@@ -126,8 +126,9 @@ function useRecordingEnd(recordingRef: RefObject<Recording | null>, reset: () =>
     recordingRef.current = null;
     reset();
   }, [recordingRef, reset]);
-  const fail = useCallback((reason: unknown, expected?: Recording) => {
-    if (expected && recordingRef.current !== expected) {
+  const fail = useCallback((reason: unknown, expected: Recording) => {
+    // A late failure of a recording that was cancelled or replaced leaves the current one alone.
+    if (recordingRef.current !== expected) {
       return;
     }
     end();
