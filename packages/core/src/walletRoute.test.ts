@@ -104,7 +104,21 @@ test('computers keep the wallet\'s install address for their browser', () => {
   });
 });
 
-test('an iPad that presents itself as a Mac stays on the computer\'s route', () => {
-  assert.equal(iosBrowserOf(`${MAC} Version/17.4 Safari/605.1.15`), null);
+test('an iPad that presents itself as a Mac takes the iPhone\'s route, told apart by its touch screen', () => {
+  const safari = `${MAC} Version/17.4 Safari/605.1.15`;
+  const chrome = `${MAC} CriOS/142.0.7444.77 Version/17.4 Safari/604.1`;
+  assert.equal(iosBrowserOf(safari), null);
+  assert.deepEqual(iosBrowserOf(safari, 5), { safari: true, version: 0 });
+  assert.deepEqual(walletRouteOf(signals(safari, { touchPoints: 5 }), PAGE), {
+    kind: 'iphoneSafari', appUrl: 'https://tensorpass.app/wallet?browser=safari',
+  });
+  // Its iPadOS version is unknown, so another browser gets the app's link only.
+  assert.deepEqual(walletRouteOf(signals(chrome, { touchPoints: 5 }), PAGE), {
+    kind: 'iphoneBrowser', safariUrl: null, appUrl: APP_URL,
+  });
+  // A Mac reports no touch point and keeps the computer's route, as does a single point.
+  for (const touchPoints of [0, 1]) {
+    assert.equal(walletRouteOf(signals(safari, { touchPoints }), PAGE).kind, 'install');
+  }
   assert.deepEqual(iosBrowserOf(`${IPAD_17} CriOS/142.0 Mobile/15E148 Safari/604.1`), { safari: false, version: 17 });
 });

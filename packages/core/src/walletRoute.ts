@@ -5,7 +5,8 @@
 // tensorpass.app that carries the page's address. On Android, Chrome and the other Chromium browsers use the
 // TensorPass app on the phone over the local connection (localConnection/), and Firefox adds the wallet from
 // Firefox Add-ons. A web view inside another app, which neither hands over nor takes an extension, and any
-// other Android browser keep the wallet's page.
+// other Android browser keep the wallet's page. An iPad takes the iPhone's route, also when it presents itself
+// as a Mac, as iPadOS does by default since version 13.
 
 import { browserOf, walletInstallUrl, visitorSignals } from './visitorBrowser.ts';
 import type { BrowserSignals, VisitorBrowser } from './visitorBrowser.ts';
@@ -25,6 +26,9 @@ const APP_LINK = 'https://tensorpass.app/open';
 // The first iOS whose Safari opens `x-safari-https://` addresses.
 const SAFARI_SCHEME_SINCE = 17;
 const IOS_DEVICE = /\b(iPhone|iPad|iPod)\b/;
+// An iPad in desktop mode sends a Mac's user agent, and only its touch screen tells it apart: a Mac reports
+// no touch point and an iPad five, so more than one marks an iPad.
+const MAC = /\bMacintosh\b/;
 const IOS_VERSION = /\bOS (\d+)_\d+/;
 // The tokens other iPhone browsers and in app browsers add to Safari's own user agent.
 const OTHER_IOS_BROWSER = /\b(CriOS|FxiOS|EdgiOS|OPiOS|OPT|GSA|DuckDuckGo|Ddg|YaBrowser|Brave|Focus)\//;
@@ -63,12 +67,17 @@ interface IosBrowser {
   version: number;
 }
 
-/** The iPhone or iPad browser the user agent names, or null for any other device. */
-export function iosBrowserOf(userAgent: string): IosBrowser | null {
-  if (!IOS_DEVICE.test(userAgent)) {
+/**
+ * The iPhone or iPad browser the user agent names, or the iPad browser a Mac's user agent hides on a touch
+ * screen, or null for any other device. A Mac's user agent carries a frozen `Mac OS X 10_15_7` and no iPadOS
+ * version, so such an iPad reads as version 0.
+ */
+export function iosBrowserOf(userAgent: string, touchPoints = 0): IosBrowser | null {
+  const ipadAsMac = MAC.test(userAgent) && touchPoints > 1;
+  if (!IOS_DEVICE.test(userAgent) && !ipadAsMac) {
     return null;
   }
-  const version = Number(IOS_VERSION.exec(userAgent)?.[1] ?? 0);
+  const version = ipadAsMac ? 0 : Number(IOS_VERSION.exec(userAgent)?.[1] ?? 0);
   const safari = /\bVersion\/[\d.]+.*\bSafari\//.test(userAgent) && !OTHER_IOS_BROWSER.test(userAgent);
   return { safari, version };
 }
@@ -89,7 +98,7 @@ export function walletRouteOf(signals: BrowserSignals, pageUrl: string): WalletR
   if (android) {
     return androidRoute(android);
   }
-  const ios = iosBrowserOf(signals.userAgent);
+  const ios = iosBrowserOf(signals.userAgent, signals.touchPoints);
   if (!ios) {
     const browser = browserOf(signals);
     return { kind: 'install', browser, url: walletInstallUrl(browser) };

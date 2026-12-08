@@ -17,12 +17,15 @@ export const BROWSER_NAMES: Record<Exclude<VisitorBrowser, 'other'>, string> = {
 };
 
 // What a page can read of its browser: the user agent, the brands of `navigator.userAgentData` where the
-// browser gives them, Brave's own `navigator.brave`, and whether the device is a phone or a tablet.
+// browser gives them, Brave's own `navigator.brave`, whether the device is a phone or a tablet, and the
+// touch points of its screen, `navigator.maxTouchPoints`, which tell an iPad that presents itself as a Mac
+// (5) from a Mac (0).
 export interface BrowserSignals {
   userAgent: string;
   brands: string[];
   brave: boolean;
   mobile: boolean;
+  touchPoints?: number;
 }
 
 const WALLET_PAGE = 'https://tensorpass.app/wallet';
@@ -95,6 +98,7 @@ interface NavigatorSignals {
   userAgent?: string;
   userAgentData?: { brands?: { brand: string }[]; mobile?: boolean };
   brave?: unknown;
+  maxTouchPoints?: number;
 }
 
 /** What this page can read of its browser, or null where there is no browser, as on a server. */
@@ -108,6 +112,7 @@ export function visitorSignals(): BrowserSignals | null {
     brands: nav.userAgentData?.brands?.map((entry) => entry.brand) ?? [],
     brave: nav.brave !== undefined,
     mobile: nav.userAgentData?.mobile === true,
+    touchPoints: nav.maxTouchPoints ?? 0,
   };
 }
 

@@ -66,7 +66,6 @@ export class McpToolSource implements ToolSource {
   private readonly clientName: string;
   private readonly fetch: McpFetch | undefined;
   private connection: Promise<Connection> | null = null;
-  private definitions: Promise<ToolDefinition[]> | null = null;
 
   constructor(url: string | URL, clientName = 'aiconnect', options: McpToolSourceOptions = {}) {
     this.url = new URL(url, globalThis.location?.href);
@@ -74,8 +73,7 @@ export class McpToolSource implements ToolSource {
     this.fetch = options.fetch;
   }
 
-  // The connection and the catalog are kept once read. A failed attempt is forgotten, so the next
-  // call asks the server again.
+  // The connection is kept once made. A failed attempt is forgotten, so the next call asks the server again.
   private connected(): Promise<Connection> {
     this.connection ??= this.connect().catch((error: unknown) => {
       this.connection = null;
@@ -121,15 +119,9 @@ export class McpToolSource implements ToolSource {
     }
   }
 
-  listTools(): Promise<ToolDefinition[]> {
-    this.definitions ??= this.readTools().catch((error: unknown) => {
-      this.definitions = null;
-      throw error;
-    });
-    return this.definitions;
-  }
-
-  private async readTools(): Promise<ToolDefinition[]> {
+  // The catalog is read at each call, on the kept connection. The server lists the tools of the caller's level,
+  // so a visitor who signs in sees the tools of their account at the next question, which reads it once.
+  async listTools(): Promise<ToolDefinition[]> {
     const { tools } = await this.request((client) => client.listTools());
     return tools.map((tool) => ({
       name: tool.name,
