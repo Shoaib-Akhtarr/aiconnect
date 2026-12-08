@@ -50,9 +50,14 @@ function installBrowser({ href, popups = true }: { href: string; popups?: boolea
     opener: {
       postMessage: (data: unknown, origin: string) => origin === location.origin && browser.deliver(data, origin),
     },
+    // The sign in's window has a name, so the browser hands an open one to the next `window.open`.
     open: () => {
       if (!popups) {
         return null;
+      }
+      const open = browser.popups.find((popup) => !popup.closed);
+      if (open) {
+        return open;
       }
       const popup = { location: { href: 'about:blank' }, closed: false, close: () => (popup.closed = true) };
       browser.popups.push(popup);
@@ -270,6 +275,79 @@ test('a callback page with no sign in waiting leaves the page alone, and a forei
   assert.equal(finishSignIn(), 'none');
   const web = source(undefined, undefined, 'https://evil.example/callback').web;
   assert.throws(() => web.signIn('openrouter'), /origin/);
+});
+
+// A fetch whose first code exchange waits until the test answers it, keeping the signal it was given.
+function slowFirstExchange() {
+  const first: { answer?: (response: Response) => void; signal?: AbortSignal | null } = {};
+  const fetch: HttpFetch = (url, init) => {
+    if (!first.answer) {
+      first.signal = init.signal;
+      return new Promise<Response>((resolve) => {
+        first.answer = resolve;
+      });
+    }
+    return exchangeFetch(url, init);
+  };
+  return { first, fetch };
+}
+
+const stateIn = (popup: { location: { href: string } }) => new URL(popup.location.href).searchParams.get('state');
+
+test('a sign in cancelled during its code exchange saves nothing, and the next one connects', async () => {
+  const browser = installBrowser({ href: `${ORIGIN}/` });
+  const { first, fetch } = slowFirstExchange();
+  const opener = source(new WebAccountStore(mapStorage()), fetch);
+  await opener.web.signIn('openrouter');
+  browser.deliver({ type: 'aiconnect:sign-in', state: stateIn(browser.popups[0]), code: 'code-first' }, ORIGIN);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  opener.web.cancel();
+  assert.equal(first.signal?.aborted, true);
+  await opener.web.signIn('tensorpass');
+  first.answer?.(Response.json({ key: 'sk-or-stale' }));
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(opener.store.read(), null);
+  assert.deepEqual(opener.web.state(), { status: 'signingIn', account: 'tensorpass' });
+  assert.equal(browser.popups[1].closed, false);
+
+  browser.deliver({ type: 'aiconnect:sign-in', state: stateIn(browser.popups[1]), code: 'code-second' }, ORIGIN);
+  await until(opener.changes, 'connected');
+  assert.equal(opener.store.read()?.account, 'tensorpass');
+});
+
+test('a sign out during the code exchange ends the sign in and saves no key', async () => {
+  const browser = installBrowser({ href: `${ORIGIN}/` });
+  const { first, fetch } = slowFirstExchange();
+  const opener = source(new WebAccountStore(mapStorage()), fetch);
+  await opener.web.signIn('openrouter');
+  browser.deliver({ type: 'aiconnect:sign-in', state: stateIn(browser.popups[0]), code: 'code-1' }, ORIGIN);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(opener.web.state(), { status: 'signingIn', account: 'openrouter' });
+
+  await opener.web.signOut();
+  assert.equal(first.signal?.aborted, true);
+  assert.deepEqual(opener.web.state(), { status: 'noWallet' });
+  first.answer?.(Response.json({ key: 'sk-or-late' }));
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(opener.store.read(), null);
+  assert.deepEqual(opener.web.state(), { status: 'noWallet' });
+});
+
+test('a sign in started again while the first computes its challenge keeps the new popup open', async () => {
+  const browser = installBrowser({ href: `${ORIGIN}/` });
+  const opener = source();
+  const first = opener.web.signIn('openrouter');
+  const second = opener.web.signIn('tensorpass');
+  await Promise.all([first, second]);
+  assert.equal(browser.popups[0].closed, true);
+  const popup = browser.popups[1];
+  assert.equal(popup.closed, false);
+  assert.equal(new URL(popup.location.href).origin, 'https://gateway.test');
+
+  browser.deliver({ type: 'aiconnect:sign-in', state: stateIn(popup), code: 'code-2' }, ORIGIN);
+  await until(opener.changes, 'connected');
+  assert.equal(opener.store.read()?.account, 'tensorpass');
 });
 
 test('a state-less callback does not intercept a TensorPass sign in, and returns clear the window mark', async () => {

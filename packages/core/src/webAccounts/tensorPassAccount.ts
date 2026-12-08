@@ -35,9 +35,10 @@ interface TokenEndpoint {
   send: HttpFetch;
 }
 
-async function postForm(endpoint: TokenEndpoint, path: string, fields: Record<string, string>) {
+async function postForm(endpoint: TokenEndpoint, path: string, fields: Record<string, string>, signal?: AbortSignal) {
   return endpoint.send(`${endpoint.url}${path}`, {
     method: 'POST',
+    signal,
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({ client_id: endpoint.siteKey, ...fields }).toString(),
   });
@@ -127,10 +128,10 @@ export function tensorPassAccount(options: TensorPassOptions): WebAccount {
       }).toString();
       return url.toString();
     },
-    async exchange({ code, verifier, redirectUri }) {
+    async exchange({ code, verifier, redirectUri, signal }) {
       return tokensOf(await postForm(endpoint, '/oauth/token', {
         grant_type: 'authorization_code', code, code_verifier: verifier, redirect_uri: redirectUri,
-      }));
+      }, signal));
     },
     session(store, onSignedOut) {
       const token = tokenReader(endpoint, store, onSignedOut);

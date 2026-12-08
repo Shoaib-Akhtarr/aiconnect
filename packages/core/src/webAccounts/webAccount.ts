@@ -20,6 +20,8 @@ export interface CodeExchange {
   code: string;
   verifier: string;
   redirectUri: string;
+  // Aborted when the sign in ends before the trade does, which stops its request.
+  signal?: AbortSignal;
 }
 
 export interface WebAccount {

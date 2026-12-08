@@ -9,6 +9,7 @@
 // the old connection is closed once its requests settle, so its event stream does not stay open.
 
 import { Client, SdkHttpError, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
+import { toolError } from './toolError.ts';
 import type { ToolCallOptions, ToolDefinition, ToolSource } from './types.ts';
 
 // The fetch the client sends its requests with, called with the server's address and the request.
@@ -144,6 +145,6 @@ export class McpToolSource implements ToolSource {
       .filter((part) => part.type === 'text')
       .map((part) => part.text)
       .join('\n');
-    return result.isError ? `Tool error: ${text}` : text;
+    return result.isError ? toolError(text) : text;
   }
 }

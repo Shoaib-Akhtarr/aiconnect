@@ -15,10 +15,11 @@
 }
 
 /* Each paragraph takes the direction of its own first words, so an English answer reads left to
-   right inside a Hebrew module and the reverse. A browser gives a list item the alignment of
-   its parent as a fixed side (text-align: match-parent), which Safari and Chrome up to 133 at
-   least resolve to "right" in a right to left module, so an item aligns to its own start. */
-.aic-answer :is(p, li),
+   right inside a Hebrew module and the reverse. A list item does the same through its dir="auto"
+   (AnswerText.tsx). A browser gives a list item the alignment of its parent as a fixed side
+   (text-align: match-parent), which Safari and Chrome up to 133 at least resolve to "right" in a
+   right to left module, so an item aligns to its own start. */
+.aic-answer p,
 .aic-question {
   unicode-bidi: plaintext;
 }
@@ -43,11 +44,13 @@
   font-weight: 700;
 }
 
+/* The indent for the numbers and bullets is the item's margin, on the start side of the item's own
+   direction, since the items of one list can read in two directions. */
 .aic-answer :is(ul, ol) {
   display: grid;
   gap: 5px;
   margin: 0;
-  padding-inline-start: 22px;
+  padding: 0;
 }
 
 .aic-answer ul {
@@ -60,6 +63,7 @@
 
 .aic-answer li {
   margin: 0;
+  margin-inline-start: 22px;
   padding-inline-start: 2px;
 }
 

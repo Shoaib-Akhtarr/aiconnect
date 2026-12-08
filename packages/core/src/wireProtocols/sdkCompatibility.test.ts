@@ -377,6 +377,47 @@ test('the Anthropic SDK sends a PDF and a plain text document', async () => {
   });
 });
 
+test('the Anthropic SDK\'s tool result marked as an error reaches the model as a tool error', async () => {
+  const wallet = scriptedWallet(textReply('Atlantis is not a city I know'));
+  const client = new Anthropic({ apiKey: 'aiwallet', fetch: wallet.fetch, maxRetries: 0 });
+  await client.messages.create({
+    model: 'x',
+    max_tokens: 100,
+    messages: [
+      { role: 'user', content: 'Weather in Atlantis?' },
+      {
+        role: 'assistant',
+        content: [{ type: 'tool_use', id: 'call_1', name: 'weather', input: { city: 'Atlantis' } }],
+      },
+      {
+        role: 'user',
+        content: [{ type: 'tool_result', tool_use_id: 'call_1', content: 'City not found', is_error: true }],
+      },
+    ],
+  });
+  assert.deepEqual(wallet.requests[0].messages.at(-1), {
+    role: 'tool', toolCallId: 'call_1', name: 'weather', content: 'Tool error: City not found',
+  });
+});
+
+test('a tool that throws in the Vercel AI SDK\'s Anthropic loop reaches the model as a tool error', async () => {
+  const wallet = scriptedWallet(toolReply(weatherCall), textReply('Paris is not available'));
+  const anthropic = createAnthropic({ apiKey: 'aiwallet', fetch: wallet.fetch });
+  const weather = tool({
+    description: 'Weather of a city',
+    inputSchema: jsonSchema<{ city: string }>({ type: 'object', properties: { city: { type: 'string' } } }),
+    execute: async (): Promise<string> => {
+      throw new Error('The weather service is down');
+    },
+  });
+  await generateText({
+    model: anthropic('claude-anything'), prompt: 'Weather?', tools: { weather }, stopWhen: stepCountIs(3),
+  });
+  const result = wallet.requests[1].messages.at(-1);
+  assert.equal(result?.role, 'tool');
+  assert.match(result.role === 'tool' ? result.content : '', /^Tool error: .*The weather service is down/);
+});
+
 test('Google Gen AI sends a PDF inline', async () => {
   const wallet = scriptedWallet(textReply('Read'));
   const client = new GoogleGenAI({ apiKey: 'aiwallet', httpOptions: { fetch: wallet.fetch } });

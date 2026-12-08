@@ -14,6 +14,7 @@ import { appendAnswer } from './answerSteps.ts';
 import { GuardStop } from './guards/chatGuard.ts';
 import type { ChatGuard } from './guards/chatGuard.ts';
 import type { AnswerStop } from './guards/policy.ts';
+import { toolError } from './toolError.ts';
 import type {
   AssistantMessage, ChatMessage, ChatResponse, ProviderSession, ToolCall, ToolDefinition, ToolSource,
 } from './types.ts';
@@ -22,8 +23,8 @@ import { WalletRequestError } from './walletProvider.ts';
 const DEFAULT_MAX_STEPS = 6;
 // The tool calls run for one answer of the model. The calls past it get a tool error.
 const DEFAULT_MAX_TOOL_CALLS = 8;
-const NOT_OFFERED = 'Tool error: this tool is not available';
-const TOO_MANY_CALLS = 'Tool error: too many tool calls in one answer';
+const NOT_OFFERED = toolError('this tool is not available');
+const TOO_MANY_CALLS = toolError('too many tool calls in one answer');
 // The status of an answer that stopped in its middle, as a web account gives it (openAiCompatibleSession.ts).
 const INTERRUPTED_STATUS = 502;
 
@@ -184,7 +185,7 @@ async function runToolCall(tools: ToolSource, call: ToolCall, run: ConversationR
     content = await untilStopped(tools.callTool(call.name, call.arguments, { signal }), signal);
   } catch (error) {
     signal?.throwIfAborted();
-    content = `Tool error: ${error instanceof Error ? error.message : String(error)}`;
+    content = toolError(error instanceof Error ? error.message : String(error));
   }
   hooks.onToolResult?.(call, content);
   return { role: 'tool', toolCallId: call.id, name: call.name, content };

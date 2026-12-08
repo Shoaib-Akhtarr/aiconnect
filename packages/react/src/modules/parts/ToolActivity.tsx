@@ -2,21 +2,20 @@
 // result is back, and the arguments the visitor's AI chose, so the visitor sees what was searched. The
 // tools the site keeps out of `visibleTools` run without a line.
 
+import { isToolError } from '@tensorpass/aiconnect';
 import type { ToolActivity as Activity } from '../../useAiChat.ts';
 import { useModuleCopy } from '../../ModuleCopyContext.ts';
 import { CheckIcon } from './icons.tsx';
 
 type ToolStatus = 'running' | 'done' | 'failed';
 
-// The conversation loop and McpToolSource both hand a failed tool's result back with this prefix.
-const TOOL_ERROR = 'Tool error:';
 const SUMMARY_LENGTH = 60;
 
 function statusOf({ result }: Activity): ToolStatus {
   if (result === null) {
     return 'running';
   }
-  return result.startsWith(TOOL_ERROR) ? 'failed' : 'done';
+  return isToolError(result) ? 'failed' : 'done';
 }
 
 function argumentSummary(args: Record<string, unknown>): string {

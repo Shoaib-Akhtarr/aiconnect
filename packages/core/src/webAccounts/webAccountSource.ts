@@ -34,7 +34,14 @@ export interface WebAccountOptions {
 
 interface Watched extends PendingSignIn {
   stop: () => void;
-  popup: Window;
+}
+
+// One sign in from its start: the popup it opened, null in a tab that went to the provider's page, and the
+// controller that ends it. Cancelling, signing out or starting another sign in aborts it, which stops its
+// code exchange and keeps everything it would still set from reaching the state.
+interface Attempt {
+  controller: AbortController;
+  popup: Window | null;
 }
 
 export interface WebAccountSourceDeps {
@@ -70,6 +77,7 @@ export class WebAccountSource {
   private pending: Watched | null = null;
   private signingIn: WebAccountId | null = null;
   private failure: WebSignInFailure | undefined;
+  private attempt: Attempt | null = null;
   private readonly onChange: () => void;
   private readonly store: WebAccountStore;
   private readonly signInCallback?: string;
@@ -120,7 +128,7 @@ export class WebAccountSource {
     forgetRedirected();
     cleanAddress();
     this.signingIn = pending.account;
-    void this.finish(pending, result);
+    void this.finish(pending, result, this.begin(null));
     return 'redirect';
   }
 
@@ -137,24 +145,37 @@ export class WebAccountSource {
     };
     this.cancel();
     const popup = openSignInWindow();
+    const signal = this.begin(popup);
     this.failure = undefined;
     this.signingIn = id;
     this.onChange();
+    // A sign in cancelled while its challenge was computed goes no further. Its popup was closed by the
+    // cancel, and the browser may already have handed the same named window to the newer sign in.
     return challengeFor(pending.verifier).then((challenge) => {
+      if (signal.aborted) {
+        return;
+      }
       const url = account.authorizeUrl({ redirectUri: pending.redirectUri, state, challenge });
       if (!popup) {
         keepForRedirect(pending);
         location.assign(url);
         return;
       }
-      this.watch(pending, popup);
+      this.watch(pending, popup, signal);
       popup.location.href = url;
-    }).catch((error: Error) => this.fail({ account: id, reason: 'failed', message: error.message }));
+    }).catch((error: Error) => {
+      if (!signal.aborted) {
+        this.fail({ account: id, reason: 'failed', message: error.message });
+      }
+    });
   }
 
-  // Ends the sign in in progress; an answer it gets later is ignored.
+  // Ends the sign in in progress, closing its popup and stopping its code exchange; an answer it gets later
+  // is ignored.
   cancel(): void {
-    this.pending?.popup.close();
+    this.attempt?.controller.abort();
+    this.attempt?.popup?.close();
+    this.attempt = null;
     this.pending?.stop();
     this.pending = null;
     if (this.signingIn) {
@@ -170,7 +191,9 @@ export class WebAccountSource {
     return account?.plan ? account.plan(this.store, () => this.signedOut()) : null;
   }
 
+  // Ends a sign in in progress too, so an exchange that finishes later saves no credential.
   async signOut(): Promise<void> {
+    this.cancel();
     const held = this.store.read();
     this.store.forget();
     this.failure = undefined;
@@ -183,13 +206,13 @@ export class WebAccountSource {
   // Waits for the popup's answer. When the page regains focus with the popup gone, the connect window
   // leaves its waiting step, and the answer is still taken if it comes: a provider page that isolates the
   // popup from its opener also makes `popup.closed` read true while the visitor is still signing in.
-  private watch(pending: PendingSignIn, popup: Window): void {
+  private watch(pending: PendingSignIn, popup: Window, signal: AbortSignal): void {
     const stopListening = listenForResult(pending.state, (result) => {
       if (result.state === this.pending?.state) {
         this.pending.stop();
         this.pending = null;
         this.signingIn = pending.account;
-        void this.finish(pending, result);
+        void this.finish(pending, result, signal);
       }
     });
     const onFocus = () => {
@@ -210,7 +233,6 @@ export class WebAccountSource {
     markWindow({ state: pending.state, account: pending.account });
     this.pending = {
       ...pending,
-      popup,
       stop: () => {
         stopListening();
         window.removeEventListener('focus', onFocus);
@@ -231,19 +253,28 @@ export class WebAccountSource {
     this.pending = null;
   }
 
-  private async finish(pending: PendingSignIn, result: SignInResult): Promise<void> {
+  // Trades the code for the credential. An attempt aborted meanwhile sets nothing: a newer sign in or a sign
+  // out owns the state.
+  private async finish(pending: PendingSignIn, result: SignInResult, signal: AbortSignal): Promise<void> {
     const account = this.accounts.get(pending.account);
     if (!account || !result.code) {
       this.fail(failureOf(pending.account, result));
       return;
     }
     try {
-      this.store.save(await account.exchange({ code: result.code, verifier: pending.verifier,
-        redirectUri: pending.redirectUri }));
+      const credential = await account.exchange({
+        code: result.code, verifier: pending.verifier, redirectUri: pending.redirectUri, signal,
+      });
+      if (signal.aborted) {
+        return;
+      }
+      this.store.save(credential);
       this.signingIn = null;
       this.onChange();
     } catch (error) {
-      this.fail({ account: pending.account, reason: 'failed', message: (error as Error).message ?? String(error) });
+      if (!signal.aborted) {
+        this.fail({ account: pending.account, reason: 'failed', message: (error as Error).message ?? String(error) });
+      }
     }
   }
 
@@ -251,6 +282,11 @@ export class WebAccountSource {
   private signedOut(): void {
     this.store.forget();
     this.onChange();
+  }
+
+  private begin(popup: Window | null): AbortSignal {
+    this.attempt = { controller: new AbortController(), popup };
+    return this.attempt.controller.signal;
   }
 
   private fail(failure: WebSignInFailure): void {
