@@ -275,6 +275,34 @@ test('with a guard, an answer may link to an address its tool returned, and to n
   );
 });
 
+test('with a guard, a step ending on an address is read apart from the next step, as the page shows it', async () => {
+  const guard = createChatGuard({ allowedLinkHosts: ['shop.example'], allowedEmails: ['help@shop.example'] });
+  for (const ending of ['You can also browse https://shop.example', 'You can also write to help@shop.example']) {
+    const { session } = streamingSession([
+      { pieces: [ending], toolCalls: [SEARCH] }, { pieces: ['Here', ' is what I found.'] },
+    ]);
+    const shown: string[] = [];
+    const added = await runConversation({
+      session, tools, guard, onText: (delta) => shown.push(delta), messages: [{ role: 'user', content: 'calm' }],
+    });
+    assert.equal(finalAnswer(added)?.content, 'Here is what I found.');
+    assert.deepEqual(shown, [ending, 'Here', ' is what I found.']);
+  }
+});
+
+test('with a guard, a refused tool call opens no paragraph, on the page as in the guard', async () => {
+  const guard = createChatGuard({ allowedLinkHosts: ['shop.example'] });
+  const unknown: ToolCall = { id: 'u', name: 'unknown', arguments: {} };
+  const { session } = streamingSession([
+    { pieces: ['You can also browse https://shop.example'], toolCalls: [unknown] }, { pieces: ['Here', ' it is.'] },
+  ]);
+  const called: string[] = [];
+  await assert.rejects(runConversation({
+    session, tools, guard, onToolCall: (call) => called.push(call.name), messages: [{ role: 'user', content: 'calm' }],
+  }), (error) => error instanceof GuardStop && error.reason === 'link');
+  assert.deepEqual(called, []);
+});
+
 test('the visitor\'s own stop still ends the answer without a guard stop', async () => {
   const controller = new AbortController();
   const guard = createChatGuard();

@@ -162,7 +162,10 @@
   letter-spacing: -0.03em;
 }
 
-.aic-page .aic-empty .aic-note {
+/* The connection step under the suggestions, whichever form it takes: the wallet's note alone, the card holding
+   the note and the sign ins, or the step of a sign in in progress. The page's empty conversation centres its
+   children, so the cap and the surface go on the step's outer element, and a note inside the card fills it. */
+.aic-page .aic-empty > :is(.aic-note, .aic-connect-card, .aic-web-step) {
   max-width: 460px;
   background: var(--aic-surface);
   box-shadow: var(--aic-m-raise);

@@ -9,6 +9,7 @@
 // what must stay out of a visitor's reach is held back on the site's server (see `checkToolResult`). An answer
 // that reached its token limit while it wrote tool calls runs none of them and ends with `answer_interrupted`.
 
+import { appendAnswer } from './answerSteps.ts';
 import { GuardStop } from './guards/chatGuard.ts';
 import type { ChatGuard } from './guards/chatGuard.ts';
 import type { AnswerStop } from './guards/policy.ts';
@@ -46,6 +47,8 @@ export interface ConversationOptions extends ConversationHooks {
 // The answer's text as it streams, checked with everything streamed before it in the question.
 interface StreamWatch {
   onText: (delta: string) => void;
+  // A tool call the page is shown: the text after it opens a paragraph of its own.
+  toolCalled: () => void;
   stopped: () => AnswerStop | null;
 }
 
@@ -56,15 +59,20 @@ interface ConversationRun {
   watch?: StreamWatch;
 }
 
+// The text is joined as the page joins it, with `appendAnswer` and the same tool calls. Read end to end, a
+// step that ended on an address ran into the next one's first word, as `https://shop.example` and `Here`
+// read as the host `shop.examplehere`, and stopped an answer the guard allows.
 function watchStream(guard: ChatGuard, onText: ConversationHooks['onText'], cut: () => void): StreamWatch {
   let streamed = '';
+  let opensStep = false;
   let stop: AnswerStop | null = null;
   return {
     onText: (delta) => {
       if (stop) {
         return;
       }
-      streamed += delta;
+      streamed = appendAnswer(streamed, delta, opensStep);
+      opensStep = false;
       const verdict = guard.checkAnswer(streamed, true);
       if (!verdict.ok) {
         stop = verdict.reason;
@@ -72,6 +80,9 @@ function watchStream(guard: ChatGuard, onText: ConversationHooks['onText'], cut:
         return;
       }
       onText?.(delta);
+    },
+    toolCalled: () => {
+      opensStep = true;
     },
     stopped: () => stop,
   };
@@ -178,6 +189,8 @@ async function answerToolCalls(run: ConversationRun, calls: ToolCall[], tools: O
       continue;
     }
     ran += 1;
+    // A refused call never reaches `onToolCall`, so the page opens no paragraph for it, and nor does the guard.
+    run.watch?.toolCalled();
     const result = await runToolCall(tools.source, call, options);
     options.guard?.remember([result]);
     results.push(result);
