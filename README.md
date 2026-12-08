@@ -131,6 +131,7 @@ const SYSTEM = 'You recommend books from this site\'s catalog. Always search the
 export function App() {
   return (
     <>
+      {/* YourSite stands for your site's own components. */}
       <YourSite />
       <AiChatPopup system={SYSTEM} mcp="/api/mcp" suggestions={['A calm book for tonight']} />
     </>
@@ -140,19 +141,50 @@ export function App() {
 
 On a first visit, the visitor clicks the floating button and connects their AI in the popup before asking a question. A visitor without the wallet sees an "Add to Chrome" button, named after their browser, that leads to the AI Wallet page.
 
-For an interface of your own, use `useAiChat`, which holds the conversation and runs the tool loop:
+For an interface of your own, use `useAiChat`, which holds the conversation and runs the tool loop. This chat shows the connect button until the visitor's AI is connected, then each question with its answer as it streams, and a form to ask the next one:
 
 ```tsx
+// src/Chat.tsx
+import { useState } from 'react';
+import type { FormEvent } from 'react';
 import { McpToolSource } from '@tensorpass/aiconnect';
-import { useAiChat } from '@tensorpass/aiconnect-react';
+import { ConnectButton, useAiChat } from '@tensorpass/aiconnect-react';
 
+const SYSTEM = 'You recommend books from this site\'s catalog. Always search the catalog before recommending.';
 const tools = new McpToolSource('/api/mcp');
 
-function Chat() {
-  const { turns, send } = useAiChat({ system: SYSTEM, tools });
-  // Render turns, and call send(question) from your form.
+export function Chat() {
+  const { turns, send, stop, busy, error, connected } = useAiChat({ system: SYSTEM, tools });
+  const [question, setQuestion] = useState('');
+
+  const ask = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    void send(question);
+    setQuestion('');
+  };
+
+  if (!connected) {
+    return <ConnectButton />;
+  }
+  return (
+    <section>
+      {turns.map((turn, index) => (
+        <article key={index}>
+          <p><strong>{turn.question}</strong></p>
+          <p>{turn.answer}</p>
+        </article>
+      ))}
+      {error ? <p role="alert">{error}</p> : null}
+      <form onSubmit={ask}>
+        <input value={question} onChange={(event) => setQuestion(event.target.value)} placeholder="Ask a question" />
+        {busy ? <button type="button" onClick={stop}>Stop</button> : <button type="submit">Send</button>}
+      </form>
+    </section>
+  );
 }
 ```
+
+The answer is Markdown. Each turn also lists the tool calls in `turn.tools`, for the site's own cards.
 
 The [React quickstart](https://tensorpass.app/docs/quickstart/react) and the [Next.js quickstart](https://tensorpass.app/docs/quickstart/nextjs) cover the connect button, the states and server rendering.
 
