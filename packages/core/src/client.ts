@@ -144,6 +144,8 @@ export class AiConnect {
   private readonly web: WebAccountSource;
   // Set once the page knows the wallet is missing: the web accounts then make the state.
   private walletMissing = false;
+  // Incremented on connect, disconnect, and link notices so a stale reconnect does not overwrite state.
+  private linkEpoch = 0;
 
   constructor(options: AiConnectOptions = {}) {
     this.web = new WebAccountSource({ options, onChange: () => this.webChanged() });
@@ -205,21 +207,32 @@ export class AiConnect {
 
   // Asks the wallet to let this site use the visitor's AI. The wallet asks the visitor the first time.
   async connect(): Promise<void> {
+    this.linkEpoch += 1;
+    const epoch = this.linkEpoch;
     const wallet = await this.findWallet();
+    if (epoch !== this.linkEpoch) {
+      return;
+    }
     if (!wallet) {
       this.walletGone();
       return;
     }
     this.setState({ status: 'connecting' });
     try {
-      this.apply(wallet, (await wallet.request('connect')) as WalletLink);
+      const link = (await wallet.request('connect')) as WalletLink;
+      if (epoch === this.linkEpoch) {
+        this.apply(wallet, link);
+      }
     } catch (error) {
-      this.setState(connectError(error));
+      if (epoch === this.linkEpoch) {
+        this.setState(connectError(error));
+      }
     }
   }
 
   // Disconnects the wallet from this site, or signs the visitor out of the web account that answers.
   async disconnect(): Promise<void> {
+    this.linkEpoch += 1;
     if (this.current.status === 'connected' && this.current.account) {
       await this.signOut();
       return;
@@ -272,7 +285,10 @@ export class AiConnect {
 
   private adopt(wallet: WalletProvider): WalletProvider {
     this.foundWallet = wallet;
-    wallet.onLink((link) => this.apply(wallet, link));
+    wallet.onLink((link) => {
+      this.linkEpoch += 1;
+      this.apply(wallet, link);
+    });
     return wallet;
   }
 
@@ -289,13 +305,19 @@ export class AiConnect {
 
   // A site the visitor already approved connects without asking anything.
   private async reconnect(): Promise<void> {
+    const epoch = this.linkEpoch;
     const wallet = await this.findWallet();
+    if (epoch !== this.linkEpoch) {
+      return;
+    }
     if (!wallet) {
       this.walletGone();
       return;
     }
     const link = await wallet.request('status').catch((): WalletLink => ({ connected: false }));
-    this.apply(wallet, link as WalletLink);
+    if (epoch === this.linkEpoch) {
+      this.apply(wallet, link as WalletLink);
+    }
   }
 
   private walletGone(): void {

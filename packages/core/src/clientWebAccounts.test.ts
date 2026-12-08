@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { afterEach, test } from 'node:test';
 import { AiConnect } from './client.ts';
 import type { ConnectionState } from './connectionState.ts';
+import type { WalletLink } from './types.ts';
+import type { WalletProvider } from './walletProvider.ts';
 import { WEB_ACCOUNT_KEY } from './webAccounts/webAccountStore.ts';
 
 const GLOBALS = ['window', 'location', 'localStorage'];
@@ -59,4 +61,43 @@ test('with neither the wallet nor a web account, a site key offers TensorPass be
   const client = new AiConnect({ siteKey: 'tpk_site' });
   assert.deepEqual(await settled(client), { status: 'noWallet' });
   assert.deepEqual(client.webAccounts, ['tensorpass', 'openrouter']);
+});
+
+test('a stale initial status check does not overwrite an in-flight connect()', async () => {
+  pageWithoutWallet(new Map());
+  let resolveStatus!: (link: WalletLink) => void;
+  let resolveConnect!: (link: WalletLink) => void;
+  const wallet: WalletProvider = {
+    isAIWallet: true,
+    host: 'extension',
+    onLink: () => () => undefined,
+    request: (method) => {
+      if (method === 'status') {
+        return new Promise<WalletLink>((resolve) => {
+          resolveStatus = resolve;
+        });
+      }
+      return new Promise<WalletLink>((resolve) => {
+        resolveConnect = resolve;
+      });
+    },
+  };
+  Object.defineProperty(globalThis, 'aiwallet', { value: wallet, configurable: true, writable: true });
+  try {
+    const client = new AiConnect();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const connecting = client.connect();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(client.state.status, 'connecting');
+
+    resolveStatus({ connected: false });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(client.state.status, 'connecting');
+
+    resolveConnect({ connected: true, providerName: 'Claude', model: 'Auto' });
+    await connecting;
+    assert.equal(client.state.status, 'connected');
+  } finally {
+    delete (globalThis as Record<string, unknown>).aiwallet;
+  }
 });
