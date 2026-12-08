@@ -36,7 +36,7 @@
   position: fixed;
   right: 20px;
   bottom: max(20px, env(safe-area-inset-bottom));
-  z-index: var(--aic-layer);
+  z-index: calc(var(--aic-layer) - 1);
   display: grid;
   place-items: center;
   width: 58px;

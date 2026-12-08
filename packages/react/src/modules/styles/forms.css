@@ -85,12 +85,14 @@
   transform-origin: bottom left;
 }
 
-/* The full page AI mode: one column on the page's ground, the conversation in the middle. */
+/* The full page AI mode: one column on the page's ground, the conversation in the middle. It covers the whole
+   screen, so it sits above a panel or a popup of the same page that was opened before it, and under the
+   lightbox of its own images. */
 .aic-page {
   position: fixed;
   inset: var(--aic-viewport-top, 0px) 0 auto;
   height: var(--aic-viewport-height, 100%);
-  z-index: var(--aic-layer);
+  z-index: calc(var(--aic-layer) + 10);
   display: flex;
   justify-content: center;
   background: var(--aic-ground);

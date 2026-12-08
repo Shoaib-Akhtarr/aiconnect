@@ -12,7 +12,7 @@ import type { WalletRequestError } from '../walletProvider.ts';
 import type { EventWriter } from './eventStream.ts';
 import type { WalletAnswer } from './walletAnswer.ts';
 import {
-  EMPTY_PARAMETERS, errorType, filePart, parseToolArguments, toolNameOf, unsupported, userContent,
+  EMPTY_PARAMETERS, errorType, filePart, requestToolArguments, toolNameOf, unsupported, userContent,
 } from './wireProtocol.ts';
 import type { AnswerContext, WireProtocol, WireRequest } from './wireProtocol.ts';
 
@@ -46,7 +46,7 @@ interface ResponsesBody {
   input?: string | InputItem[];
   instructions?: string;
   tools?: WireTool[];
-  tool_choice?: string | { type: string; name?: string };
+  tool_choice?: string | { type: string; name?: string } | null;
   text?: { format?: { type: string; name?: string; schema?: JsonSchema; strict?: boolean } };
   max_output_tokens?: number;
   temperature?: number;
@@ -87,7 +87,7 @@ function partsOf(content: string | InputPart[] | undefined): ContentPart[] {
 // A function call joins the assistant turn just before it, as the provider produced them together.
 function readFunctionCall({ messages, names }: Reading, item: InputItem): void {
   const call: ToolCall = {
-    id: item.call_id ?? '', name: item.name ?? '', arguments: parseToolArguments(item.arguments),
+    id: item.call_id ?? '', name: item.name ?? '', arguments: requestToolArguments(item.arguments),
   };
   names.set(call.id, call.name);
   const last = messages.at(-1);
@@ -148,8 +148,11 @@ function readTools(tools?: WireTool[]): ToolDefinition[] | undefined {
 }
 
 function readToolChoice(choice: ResponsesBody['tool_choice']): ToolChoice | undefined {
+  if (!choice) {
+    return undefined;
+  }
   if (typeof choice !== 'object') {
-    return choice as ToolChoice | undefined;
+    return choice as ToolChoice;
   }
   if (choice.type !== 'function' || !choice.name) {
     throw unsupported(`a ${choice.type} tool choice`);
