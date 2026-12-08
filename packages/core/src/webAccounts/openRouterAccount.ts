@@ -34,9 +34,10 @@ export function openRouterAccount(model: string, context: WebAccountContext = {}
       }).toString();
       return url.toString();
     },
-    async exchange({ code, verifier }) {
+    async exchange({ code, verifier, signal }) {
       const response = await send(KEY_EXCHANGE_URL, {
         method: 'POST',
+        signal,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ code, code_verifier: verifier, code_challenge_method: 'S256' }),
       });

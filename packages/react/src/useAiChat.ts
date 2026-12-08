@@ -11,7 +11,7 @@ import type { Dispatch, RefObject, SetStateAction } from 'react';
 import { createChatGuard, failureCodeOf, GuardStop, runConversation } from '@tensorpass/aiconnect';
 import type {
   AiConnect, ChatGuard, ChatMessage, ConnectionState, ContentPart, ConversationHooks, GuardPolicy, ProviderSession,
-  ToolCall, ToolSource, WalletFailureCode,
+  ReadableParts, ToolCall, ToolSource, WalletFailureCode,
 } from '@tensorpass/aiconnect';
 import { partsForModel, UNKNOWN_READS } from '@tensorpass/aiconnect/attachments';
 import type { PreparedAttachment } from '@tensorpass/aiconnect/attachments';
@@ -63,17 +63,34 @@ function updateLast(turns: ChatTurn[], change: (turn: ChatTurn) => ChatTurn): Ch
   return [...turns.slice(0, -1), change(turns.at(-1)!)];
 }
 
-// Writes the conversation's progress into the last turn, as the answer streams and the tools run. The
-// words the model writes after a tool's result start a paragraph of their own. A conversation that was
-// stopped writes nothing more, so a question sent right after it keeps its own turn.
-function lastTurnHooks(
-  setTurns: Dispatch<SetStateAction<ChatTurn[]>>, signal: AbortSignal, guard: ChatGuard,
-): ConversationHooks {
-  const updateTurn = (change: (turn: ChatTurn) => ChatTurn) => {
-    if (!signal.aborted) {
-      setTurns((current) => updateLast(current, change));
-    }
+// The writes of one question's run. A run that was stopped, by `stop`, by `reset` or by a question sent while it
+// ran, writes nothing more: the last turn may by then be another question's, and a session may end a stopped
+// answer with the text it had in place of an error. The transcript keeps the exchanges of the runs that ended.
+interface RunWrites {
+  updateTurn: (change: (turn: ChatTurn) => ChatTurn) => void;
+  keep: (messages: ChatMessage[]) => void;
+}
+
+function runWrites(
+  signal: AbortSignal, setTurns: Dispatch<SetStateAction<ChatTurn[]>>, transcript: RefObject<ChatMessage[]>,
+): RunWrites {
+  return {
+    updateTurn: (change) => {
+      if (!signal.aborted) {
+        setTurns((current) => updateLast(current, change));
+      }
+    },
+    keep: (messages) => {
+      if (!signal.aborted) {
+        transcript.current = [...transcript.current, ...messages];
+      }
+    },
   };
+}
+
+// Writes the conversation's progress into the last turn, as the answer streams and the tools run. The
+// words the model writes after a tool's result start a paragraph of their own.
+function lastTurnHooks(updateTurn: RunWrites['updateTurn'], guard: ChatGuard): ConversationHooks {
   let newStep = false;
   return {
     onText: (delta) => {
@@ -99,22 +116,22 @@ interface QuestionRun {
   guard: ChatGuard;
   transcript: RefObject<ChatMessage[]>;
   asked: ChatMessage;
-  controller: AbortController;
-  setTurns: Dispatch<SetStateAction<ChatTurn[]>>;
+  signal: AbortSignal;
+  writes: RunWrites;
 }
 
 // Runs one question on the visitor's model and keeps the exchange in the transcript. A question that
 // was stopped or failed adds nothing to it.
-async function answerQuestion({ session, tools, guard, transcript, asked, controller, setTurns }: QuestionRun) {
+async function answerQuestion({ session, tools, guard, transcript, asked, signal, writes }: QuestionRun) {
   const added = await runConversation({
     session,
     tools,
     guard,
     messages: withinRequestBudget([...transcript.current, asked]),
-    signal: controller.signal,
-    ...lastTurnHooks(setTurns, controller.signal, guard),
+    signal,
+    ...lastTurnHooks(writes.updateTurn, guard),
   });
-  transcript.current = [...transcript.current, asked, ...added];
+  writes.keep([asked, ...added]);
 }
 
 // Shows the safe answer in place of what a guard stopped: the site's own, or the module's words for a
@@ -122,9 +139,9 @@ async function answerQuestion({ session, tools, guard, transcript, asked, contro
 // reads the exchange without the text it should not have written; a stopped question never reaches it.
 function showStop(stop: GuardStop, run: QuestionRun, copy: ModuleMessages) {
   const safeAnswer = run.guard.policy.safeAnswer ?? (stop.stage === 'question' ? copy.guardQuestion : copy.guardAnswer);
-  run.setTurns((current) => updateLast(current, (turn) => ({ ...turn, answer: safeAnswer, blocked: stop.stage })));
+  run.writes.updateTurn((turn) => ({ ...turn, answer: safeAnswer, blocked: stop.stage }));
   if (stop.stage === 'answer') {
-    run.transcript.current = [...run.transcript.current, run.asked, { role: 'assistant', content: safeAnswer }];
+    run.writes.keep([run.asked, { role: 'assistant', content: safeAnswer }]);
   }
 }
 
@@ -160,13 +177,15 @@ interface SendContext {
 }
 
 // The visitor's message: the text, then the attachments as the account that answers reads them.
-async function askedMessage(question: AskedQuestion, context: SendContext): Promise<ChatMessage> {
+async function askedMessage(
+  question: AskedQuestion, reads: ReadableParts, updateTurn: RunWrites['updateTurn'],
+): Promise<ChatMessage> {
   if (question.attachments.length === 0) {
     return { role: 'user', content: question.text };
   }
-  const { parts, unread } = await partsForModel(question.attachments, context.connection.reads ?? UNKNOWN_READS);
+  const { parts, unread } = await partsForModel(question.attachments, reads);
   if (unread) {
-    context.setTurns((current) => updateLast(current, (turn) => ({ ...turn, unread })));
+    updateTurn((turn) => ({ ...turn, unread }));
   }
   const text: ContentPart[] = question.text ? [{ type: 'text', text: question.text }] : [];
   return { role: 'user', content: [...text, ...parts] };
@@ -176,21 +195,24 @@ async function askedMessage(question: AskedQuestion, context: SendContext): Prom
 async function sendQuestion(question: AskedQuestion, context: SendContext): Promise<void> {
   const { connection, guard, tools, transcript, abort, setTurns, setFailure, setBusy, copy, failures } = context;
   const controller = new AbortController();
+  const { signal } = controller;
   abort.current = controller;
   setBusy(true);
   setFailure(null);
   setTurns((current) => [...current, {
     question: question.text, attachments: question.attachments, answer: '', tools: [],
   }]);
-  const run: QuestionRun = { session: connection.session, tools, guard, transcript, controller, setTurns,
-    asked: { role: 'user', content: question.text } };
+  const run: QuestionRun = { session: connection.session, tools, guard, transcript, signal,
+    writes: runWrites(signal, setTurns, transcript), asked: { role: 'user', content: question.text } };
   try {
-    run.asked = await askedMessage(question, context);
+    run.asked = await askedMessage(question, connection.reads ?? UNKNOWN_READS, run.writes.updateTurn);
+    // A question stopped while its files were read asks the model nothing.
+    signal.throwIfAborted();
     await answerQuestion(run);
   } catch (reason) {
     if (reason instanceof GuardStop) {
       showStop(reason, run, copy);
-    } else if (!controller.signal.aborted) {
+    } else if (!signal.aborted) {
       // An answer the site stopped itself ends without an error.
       setFailure(answerFailure(reason, connection, failures));
     }

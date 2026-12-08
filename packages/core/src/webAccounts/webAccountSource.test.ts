@@ -3,6 +3,7 @@ import { afterEach, test } from 'node:test';
 import type { ConnectionState } from '../connectionState.ts';
 import type { HttpFetch } from './openAiCompatibleSession.ts';
 import { finishSignIn } from './finishSignIn.ts';
+import { SIGN_IN_WAIT_MS, isSignInReturn, keepForRedirect, markWindow, windowMark } from './signInWindow.ts';
 import { WebAccountSource } from './webAccountSource.ts';
 import { WebAccountStore } from './webAccountStore.ts';
 import type { KeyValueStorage } from './webAccountStore.ts';
@@ -49,9 +50,14 @@ function installBrowser({ href, popups = true }: { href: string; popups?: boolea
     opener: {
       postMessage: (data: unknown, origin: string) => origin === location.origin && browser.deliver(data, origin),
     },
+    // The sign in's window has a name, so the browser hands an open one to the next `window.open`.
     open: () => {
       if (!popups) {
         return null;
+      }
+      const open = browser.popups.find((popup) => !popup.closed);
+      if (open) {
+        return open;
       }
       const popup = { location: { href: 'about:blank' }, closed: false, close: () => (popup.closed = true) };
       browser.popups.push(popup);
@@ -271,39 +277,136 @@ test('a callback page with no sign in waiting leaves the page alone, and a forei
   assert.throws(() => web.signIn('openrouter'), /origin/);
 });
 
-test('cancelling or restarting while code exchange is in flight ignores the stale response', async () => {
-  const browser = installBrowser({ href: `${ORIGIN}/` });
-  let resolveExchange!: (response: Response) => void;
-  let calls = 0;
-  const slowFetch: HttpFetch = () => {
-    calls += 1;
-    if (calls === 1) {
+// A fetch whose first code exchange waits until the test answers it, keeping the signal it was given.
+function slowFirstExchange() {
+  const first: { answer?: (response: Response) => void; signal?: AbortSignal | null } = {};
+  const fetch: HttpFetch = (url, init) => {
+    if (!first.answer) {
+      first.signal = init.signal;
       return new Promise<Response>((resolve) => {
-        resolveExchange = resolve;
+        first.answer = resolve;
       });
     }
-    return Promise.resolve(Response.json({ access_token: 'tpp-2', refresh_token: 'tpr-2', expires_in: 900 }));
+    return exchangeFetch(url, init);
   };
-  const store = new WebAccountStore(mapStorage());
-  const opener = source(store, slowFetch);
+  return { first, fetch };
+}
 
+const stateIn = (popup: { location: { href: string } }) => new URL(popup.location.href).searchParams.get('state');
+
+test('a sign in cancelled during its code exchange saves nothing, and the next one connects', async () => {
+  const browser = installBrowser({ href: `${ORIGIN}/` });
+  const { first, fetch } = slowFirstExchange();
+  const opener = source(new WebAccountStore(mapStorage()), fetch);
   await opener.web.signIn('openrouter');
-  const firstState = new URL(browser.popups[0].location.href).searchParams.get('state');
-  browser.deliver({ type: 'aiconnect:sign-in', state: firstState, code: 'code-first' }, ORIGIN);
+  browser.deliver({ type: 'aiconnect:sign-in', state: stateIn(browser.popups[0]), code: 'code-first' }, ORIGIN);
   await new Promise((resolve) => setTimeout(resolve, 0));
 
   opener.web.cancel();
+  assert.equal(first.signal?.aborted, true);
   await opener.web.signIn('tensorpass');
-  assert.deepEqual(opener.web.state(), { status: 'signingIn', account: 'tensorpass' });
-
-  resolveExchange(Response.json({ key: 'sk-or-stale' }));
+  first.answer?.(Response.json({ key: 'sk-or-stale' }));
   await new Promise((resolve) => setTimeout(resolve, 5));
-  assert.equal(store.read(), null);
+  assert.equal(opener.store.read(), null);
   assert.deepEqual(opener.web.state(), { status: 'signingIn', account: 'tensorpass' });
   assert.equal(browser.popups[1].closed, false);
 
-  const secondState = new URL(browser.popups[1].location.href).searchParams.get('state');
-  browser.deliver({ type: 'aiconnect:sign-in', state: secondState, code: 'code-second' }, ORIGIN);
+  browser.deliver({ type: 'aiconnect:sign-in', state: stateIn(browser.popups[1]), code: 'code-second' }, ORIGIN);
   await until(opener.changes, 'connected');
-  assert.equal(store.read()?.account, 'tensorpass');
+  assert.equal(opener.store.read()?.account, 'tensorpass');
+});
+
+test('a sign out during the code exchange ends the sign in and saves no key', async () => {
+  const browser = installBrowser({ href: `${ORIGIN}/` });
+  const { first, fetch } = slowFirstExchange();
+  const opener = source(new WebAccountStore(mapStorage()), fetch);
+  await opener.web.signIn('openrouter');
+  browser.deliver({ type: 'aiconnect:sign-in', state: stateIn(browser.popups[0]), code: 'code-1' }, ORIGIN);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(opener.web.state(), { status: 'signingIn', account: 'openrouter' });
+
+  await opener.web.signOut();
+  assert.equal(first.signal?.aborted, true);
+  assert.deepEqual(opener.web.state(), { status: 'noWallet' });
+  first.answer?.(Response.json({ key: 'sk-or-late' }));
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(opener.store.read(), null);
+  assert.deepEqual(opener.web.state(), { status: 'noWallet' });
+});
+
+test('a sign in started again while the first computes its challenge keeps the new popup open', async () => {
+  const browser = installBrowser({ href: `${ORIGIN}/` });
+  const opener = source();
+  const first = opener.web.signIn('openrouter');
+  const second = opener.web.signIn('tensorpass');
+  await Promise.all([first, second]);
+  assert.equal(browser.popups[0].closed, true);
+  const popup = browser.popups[1];
+  assert.equal(popup.closed, false);
+  assert.equal(new URL(popup.location.href).origin, 'https://gateway.test');
+
+  browser.deliver({ type: 'aiconnect:sign-in', state: stateIn(popup), code: 'code-2' }, ORIGIN);
+  await until(opener.changes, 'connected');
+  assert.equal(opener.store.read()?.account, 'tensorpass');
+});
+
+test('a state-less callback does not intercept a TensorPass sign in, and returns clear the window mark', async () => {
+  const browser = installBrowser({ href: `${ORIGIN}/` });
+  const opener = source();
+  await opener.web.signIn('tensorpass');
+  const state = new URL(browser.popups[0].location.href).searchParams.get('state')!;
+  assert.equal(windowMark()?.account, 'tensorpass');
+
+  location.href = `${ORIGIN}/?error=access_denied`;
+  assert.equal(isSignInReturn(location.href), false);
+  assert.equal(source(new WebAccountStore(mapStorage())).web.takeCallback(), null);
+  assert.equal(finishSignIn(), 'none');
+  assert.equal(opener.web.state().status, 'signingIn');
+
+  location.href = `${ORIGIN}/?code=code-6&state=${state}`;
+  assert.equal(isSignInReturn(location.href), true);
+  assert.equal(finishSignIn(), 'window');
+  assert.equal(localStorage.getItem('aiconnect:sign-in-window'), null);
+  await until(opener.changes, 'connected');
+
+  location.href = `${ORIGIN}/?code=PROMO20`;
+  assert.equal(source(new WebAccountStore(mapStorage())).web.takeCallback(), null);
+  assert.equal(finishSignIn(), 'none');
+});
+
+test('leaving the opener page or letting the window mark expire clears it so stray codes do not stick', async () => {
+  const browser = installBrowser({ href: `${ORIGIN}/` });
+  const opener = source();
+  await opener.web.signIn('openrouter');
+  assert.ok(localStorage.getItem('aiconnect:sign-in-window'));
+
+  window.dispatchEvent(new Event('pagehide'));
+  assert.equal(localStorage.getItem('aiconnect:sign-in-window'), null);
+  assert.equal(opener.web.state().status, 'noWallet');
+  assert.equal(browser.popups[0].closed, true);
+
+  location.href = `${ORIGIN}/?code=PROMO20`;
+  assert.equal(source(new WebAccountStore(mapStorage())).web.takeCallback(), null);
+
+  // An expired or legacy plain-string mark is discarded on read.
+  markWindow({ state: 'old-state', account: 'openrouter' }, 1_000);
+  assert.equal(windowMark(1_000 + SIGN_IN_WAIT_MS), null);
+  assert.equal(localStorage.getItem('aiconnect:sign-in-window'), null);
+
+  localStorage.setItem('aiconnect:sign-in-window', 'legacy-plain-state');
+  assert.equal(windowMark(), null);
+  assert.equal(localStorage.getItem('aiconnect:sign-in-window'), null);
+});
+
+test('a sign in the tab left for OpenRouter more than its wait ago takes no code of a later address', () => {
+  installBrowser({ href: `${ORIGIN}/?code=PROMO20` });
+  const pending = { account: 'openrouter' as const, state: 's', verifier: 'v', redirectUri: `${ORIGIN}/`,
+    returnTo: `${ORIGIN}/` };
+  keepForRedirect(pending, Date.now() - SIGN_IN_WAIT_MS - 1);
+  assert.equal(isSignInReturn(location.href), false);
+  assert.equal(source().web.takeCallback(), null);
+  assert.equal(sessionStorage.getItem('aiconnect:sign-in'), null);
+
+  keepForRedirect(pending);
+  assert.equal(isSignInReturn(location.href), true);
 });

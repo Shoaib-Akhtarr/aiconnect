@@ -49,12 +49,50 @@ test('a failing tool becomes a tool error the model can read', async () => {
   assert.equal(added[1].role === 'tool' && added[1].content, 'Tool error: down');
 });
 
-test('the last step offers no tools so the model concludes', async () => {
+test('the last step offers no tools so the model concludes, and the catalog is read once', async () => {
+  let listed = 0;
+  const counted: ToolSource = { ...tools, listTools: async () => { listed += 1; return tools.listTools(); } };
   const call = { role: 'assistant' as const, content: '', toolCalls: [{ id: 'a', name: 'search', arguments: {} }] };
   const session = scriptedSession([call, call, { role: 'assistant', content: 'Done.' }]);
-  await runConversation({ session, tools, maxSteps: 3, messages: [{ role: 'user', content: 'x' }] });
+  await runConversation({ session, tools: counted, maxSteps: 3, messages: [{ role: 'user', content: 'x' }] });
   assert.equal(session.requests[1].tools?.length, 1);
   assert.equal(session.requests[2].tools, undefined);
+  assert.equal(listed, 1);
+});
+
+function unreadableCatalog(): ToolSource & { listed: () => number } {
+  let listed = 0;
+  return {
+    ...tools,
+    listTools: async () => {
+      listed += 1;
+      throw new Error('MCP catalog unavailable');
+    },
+    listed: () => listed,
+  };
+}
+
+test('a run of one step reads no tool catalog, so one that fails does not stop the answer', async () => {
+  const catalog = unreadableCatalog();
+  const session = scriptedSession([{ role: 'assistant', content: 'Try Piranesi.' }]);
+  const added = await runConversation({
+    session, tools: catalog, maxSteps: 1, messages: [{ role: 'user', content: 'a calm book' }],
+  });
+  assert.equal(catalog.listed(), 0);
+  assert.equal(session.requests.length, 1);
+  assert.equal(session.requests[0].tools, undefined);
+  assert.deepEqual(added, [{ role: 'assistant', content: 'Try Piranesi.' }]);
+});
+
+test('a run whose first step offers tools still stops when the catalog cannot be read', async () => {
+  const catalog = unreadableCatalog();
+  const session = scriptedSession([{ role: 'assistant', content: 'Try Piranesi.' }]);
+  await assert.rejects(
+    runConversation({ session, tools: catalog, maxSteps: 2, messages: [{ role: 'user', content: 'x' }] }),
+    /MCP catalog unavailable/,
+  );
+  assert.equal(catalog.listed(), 1);
+  assert.equal(session.requests.length, 0);
 });
 
 test('a tool the model was not offered gets a tool error and never runs', async () => {
@@ -91,6 +129,24 @@ test('tool calls on the last step, which offers none, do not run and leave the a
   assert.deepEqual(ran, ['search']);
   assert.deepEqual(added.at(-1), { role: 'assistant', content: 'Let me look.' });
   assert.equal(finalAnswer(added)?.content, 'Let me look.');
+});
+
+test('tool calls of an answer cut at its token limit do not run, and the answer stops as interrupted', async () => {
+  // A wallet or a session of the site's own that reads the cut call's arguments as far as they went.
+  const session: ProviderSession = {
+    providerId: 'test',
+    model: 'test',
+    chat: async () => ({
+      message: { role: 'assistant', content: '', toolCalls: [SEARCH] }, finishReason: 'length', model: 'test',
+    }),
+  };
+  const ran: unknown[] = [];
+  const counting: ToolSource = { ...tools, callTool: async (name) => String(ran.push(name)) };
+  await assert.rejects(
+    runConversation({ session, tools: counting, messages: [{ role: 'user', content: 'x' }] }),
+    { name: 'WalletRequestError', status: 502, code: 'answer_interrupted' },
+  );
+  assert.deepEqual(ran, []);
 });
 
 test('one answer runs its share of tools, and the calls past it get a tool error', async () => {
