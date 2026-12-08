@@ -4,16 +4,14 @@
 
 import { useCallback, useReducer, useRef, useState } from 'react';
 import {
-  checkAttachment, DEFAULT_MAX_ATTACHMENT_BYTES, DEFAULT_MAX_ATTACHMENTS, prepareAttachment,
+  checkAttachment, DEFAULT_MAX_ATTACHMENT_BYTES, DEFAULT_MAX_ATTACHMENTS, fitsQuestion, prepareAttachment,
   UnreadableFileError,
 } from '@tensorpass/aiconnect/attachments';
 import type { AttachmentPolicy, AttachmentRefusal } from '@tensorpass/aiconnect/attachments';
 import { useModuleCopy } from '../../../ModuleCopyContext.ts';
 import type { ModuleMessages } from '../../../messages.ts';
-import {
-  attachmentList, createAttachmentTracker, readyAttachments, stillReading,
-} from './attachmentList.ts';
-import type { AttachmentItem, AttachmentTracker } from './attachmentList.ts';
+import { attachmentList, heldBytes, readyAttachments, stillReading } from './attachmentList.ts';
+import type { AttachmentAction, AttachmentItem } from './attachmentList.ts';
 import { fileSize } from './fileSize.ts';
 
 function refusalText(refusal: AttachmentRefusal, policy: AttachmentPolicy, copy: ModuleMessages, locale: string) {
@@ -32,24 +30,39 @@ function refusalText(refusal: AttachmentRefusal, policy: AttachmentPolicy, copy:
 export function useAttachments(policy: AttachmentPolicy | undefined) {
   const { moduleMessages, locale } = useModuleCopy();
   const [items, dispatch] = useReducer(attachmentList, []);
-  const trackerRef = useRef<AttachmentTracker | null>(null);
-  const tracker = useCallback(() => (trackerRef.current ??= createAttachmentTracker(dispatch)), []);
+  // The list with every change applied at once, ahead of the render: files read at the same time check the
+  // count and the bytes against each other, and a file removed while it was read is known to be gone.
+  const latest = useRef<AttachmentItem[]>(items);
+  const apply = useCallback((action: AttachmentAction) => {
+    latest.current = attachmentList(latest.current, action);
+    dispatch(action);
+  }, []);
   const [note, setNote] = useState<string | null>(null);
 
+  // A file removed while it was read leaves no note.
   const read = useCallback(async (file: File, item: AttachmentItem, mediaType: string, rules: AttachmentPolicy) => {
+    const held = () => latest.current.some((each) => each.id === item.id);
     try {
       const prepared = await prepareAttachment(file, item.kind, mediaType);
-      if (tracker().finish(item.id, prepared, rules) === 'overSize') {
+      if (!held()) {
+        return;
+      }
+      if (!fitsQuestion(prepared.bytes, heldBytes(latest.current, item.id), rules)) {
+        apply({ type: 'remove', id: item.id });
         setNote(refusalText('size', rules, moduleMessages, locale));
+        return;
       }
+      apply({ type: 'ready', id: item.id, prepared });
     } catch (error) {
-      if (tracker().fail(item.id)) {
-        setNote(error instanceof UnreadableFileError
-          ? moduleMessages.attachUnreadable.replaceAll('{name}', file.name)
-          : moduleMessages.attachRefusedType);
+      if (!held()) {
+        return;
       }
+      apply({ type: 'remove', id: item.id });
+      setNote(error instanceof UnreadableFileError
+        ? moduleMessages.attachUnreadable.replaceAll('{name}', file.name)
+        : moduleMessages.attachRefusedType);
     }
-  }, [moduleMessages, locale, tracker]);
+  }, [apply, moduleMessages, locale]);
 
   const add = useCallback((files: File[]) => {
     if (!policy) {
@@ -57,26 +70,26 @@ export function useAttachments(policy: AttachmentPolicy | undefined) {
     }
     setNote(null);
     for (const file of files) {
-      const check = checkAttachment(file, policy, tracker().current().length);
+      const check = checkAttachment(file, policy, latest.current.length);
       if (!check.ok) {
         setNote(refusalText(check.refusal, policy, moduleMessages, locale));
         continue;
       }
       const item = { id: crypto.randomUUID(), name: file.name, size: file.size, kind: check.kind, prepared: null };
-      tracker().apply({ type: 'add', item });
+      apply({ type: 'add', item });
       void read(file, item, check.mediaType, policy);
     }
-  }, [policy, moduleMessages, locale, read, tracker]);
+  }, [policy, apply, moduleMessages, locale, read]);
 
   const remove = useCallback((id: string) => {
     setNote(null);
-    tracker().apply({ type: 'remove', id });
-  }, [tracker]);
+    apply({ type: 'remove', id });
+  }, [apply]);
 
   const clear = useCallback(() => {
     setNote(null);
-    tracker().apply({ type: 'clear' });
-  }, [tracker]);
+    apply({ type: 'clear' });
+  }, [apply]);
 
   return {
     policy, items, note, add, remove, clear, ready: readyAttachments(items), reading: stillReading(items),

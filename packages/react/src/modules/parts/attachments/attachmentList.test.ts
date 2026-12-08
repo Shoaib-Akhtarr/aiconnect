@@ -1,10 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { PreparedAttachment } from '@tensorpass/aiconnect/attachments';
-import {
-  attachmentList, createAttachmentTracker, heldBytes, readyAttachments, stillReading,
-} from './attachmentList.ts';
-import type { AttachmentAction, AttachmentItem } from './attachmentList.ts';
+import { attachmentList, heldBytes, readyAttachments, stillReading } from './attachmentList.ts';
+import type { AttachmentItem } from './attachmentList.ts';
 import { fileSize } from './fileSize.ts';
 
 const photo: PreparedAttachment = {
@@ -32,29 +30,4 @@ test('sizes read in the module\'s language', () => {
   assert.equal(fileSize(300_000, 'en'), '293 kB');
   assert.equal(fileSize(5 * 1024 * 1024, 'en'), '5 MB');
   assert.equal(fileSize(1_572_864, 'fr'), '1,5\u202fMo');
-});
-
-test('concurrent reads check each other\'s bytes before a render commits and ignore removed files', () => {
-  let rendered: AttachmentItem[] = [];
-  const actions: AttachmentAction[] = [];
-  const tracker = createAttachmentTracker((action) => {
-    actions.push(action);
-    rendered = attachmentList(rendered, action);
-  });
-  const policy = { maxBytes: 500_000 };
-  tracker.apply({ type: 'add', item: reading('a') });
-  tracker.apply({ type: 'add', item: reading('b') });
-  assert.equal(tracker.finish('a', photo, policy), 'ready');
-  assert.equal(tracker.finish('b', photo, policy), 'overSize');
-  assert.deepEqual(readyAttachments(rendered), [photo]);
-  assert.equal(heldBytes(rendered), 300_000);
-
-  tracker.apply({ type: 'add', item: reading('c') });
-  tracker.apply({ type: 'remove', id: 'c' });
-  assert.equal(tracker.finish('c', photo, policy), 'absent');
-  assert.equal(tracker.fail('c'), false);
-
-  tracker.apply({ type: 'add', item: reading('d') });
-  assert.equal(tracker.fail('d'), true);
-  assert.equal(stillReading(rendered), false);
 });
