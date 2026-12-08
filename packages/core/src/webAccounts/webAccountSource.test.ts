@@ -270,3 +270,40 @@ test('a callback page with no sign in waiting leaves the page alone, and a forei
   const web = source(undefined, undefined, 'https://evil.example/callback').web;
   assert.throws(() => web.signIn('openrouter'), /origin/);
 });
+
+test('cancelling or restarting while code exchange is in flight ignores the stale response', async () => {
+  const browser = installBrowser({ href: `${ORIGIN}/` });
+  let resolveExchange!: (response: Response) => void;
+  let calls = 0;
+  const slowFetch: HttpFetch = () => {
+    calls += 1;
+    if (calls === 1) {
+      return new Promise<Response>((resolve) => {
+        resolveExchange = resolve;
+      });
+    }
+    return Promise.resolve(Response.json({ access_token: 'tpp-2', refresh_token: 'tpr-2', expires_in: 900 }));
+  };
+  const store = new WebAccountStore(mapStorage());
+  const opener = source(store, slowFetch);
+
+  await opener.web.signIn('openrouter');
+  const firstState = new URL(browser.popups[0].location.href).searchParams.get('state');
+  browser.deliver({ type: 'aiconnect:sign-in', state: firstState, code: 'code-first' }, ORIGIN);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  opener.web.cancel();
+  await opener.web.signIn('tensorpass');
+  assert.deepEqual(opener.web.state(), { status: 'signingIn', account: 'tensorpass' });
+
+  resolveExchange(Response.json({ key: 'sk-or-stale' }));
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(store.read(), null);
+  assert.deepEqual(opener.web.state(), { status: 'signingIn', account: 'tensorpass' });
+  assert.equal(browser.popups[1].closed, false);
+
+  const secondState = new URL(browser.popups[1].location.href).searchParams.get('state');
+  browser.deliver({ type: 'aiconnect:sign-in', state: secondState, code: 'code-second' }, ORIGIN);
+  await until(opener.changes, 'connected');
+  assert.equal(store.read()?.account, 'tensorpass');
+});

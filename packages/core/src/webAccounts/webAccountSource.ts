@@ -73,6 +73,8 @@ export class WebAccountSource {
   private pending: Watched | null = null;
   private signingIn: WebAccountId | null = null;
   private failure: WebSignInFailure | undefined;
+  // Incremented on cancel, new signIn, or signOut so stale async continuations do not commit.
+  private attempt = 0;
   private readonly onChange: () => void;
   private readonly store: WebAccountStore;
   private readonly signInCallback?: string;
@@ -121,11 +123,15 @@ export class WebAccountSource {
     if (!pending || !result) {
       return null;
     }
+    this.forgetRedirectedAndStart(pending, result, this.attempt);
+    return 'redirect';
+  }
+
+  private forgetRedirectedAndStart(pending: PendingSignIn, result: SignInResult, attempt: number): void {
     forgetRedirected();
     cleanAddress();
     this.signingIn = pending.account;
-    void this.finish(pending, result);
-    return 'redirect';
+    void this.finish(pending, result, attempt);
   }
 
   // Starts a sign in. It must run from the visitor's click, which lets the browser open the popup.
@@ -140,24 +146,34 @@ export class WebAccountSource {
       returnTo: pageAddress(),
     };
     this.cancel();
+    const attempt = this.attempt;
     const popup = openSignInWindow();
     this.failure = undefined;
     this.signingIn = id;
     this.onChange();
     return challengeFor(pending.verifier).then((challenge) => {
+      if (attempt !== this.attempt) {
+        popup?.close();
+        return;
+      }
       const url = account.authorizeUrl({ redirectUri: pending.redirectUri, state, challenge });
       if (!popup) {
         keepForRedirect(pending);
         location.assign(url);
         return;
       }
-      this.watch(pending, popup);
+      this.watch(pending, popup, attempt);
       popup.location.href = url;
-    }).catch((error: Error) => this.fail({ account: id, reason: 'failed', message: error.message }));
+    }).catch((error: Error) => {
+      if (attempt === this.attempt) {
+        this.fail({ account: id, reason: 'failed', message: error.message });
+      }
+    });
   }
 
   // Ends the sign in in progress; an answer it gets later is ignored.
   cancel(): void {
+    this.attempt += 1;
     this.pending?.popup.close();
     this.pending?.stop();
     this.pending = null;
@@ -175,6 +191,7 @@ export class WebAccountSource {
   }
 
   async signOut(): Promise<void> {
+    this.attempt += 1;
     const held = this.store.read();
     this.store.forget();
     this.failure = undefined;
@@ -187,13 +204,13 @@ export class WebAccountSource {
   // Waits for the popup's answer. When the page regains focus with the popup gone, the connect window
   // leaves its waiting step, and the answer is still taken if it comes: a provider page that isolates the
   // popup from its opener also makes `popup.closed` read true while the visitor is still signing in.
-  private watch(pending: PendingSignIn, popup: Window): void {
+  private watch(pending: PendingSignIn, popup: Window, attempt: number): void {
     const stopListening = listenForResult(pending.state, (result) => {
-      if (result.state === this.pending?.state) {
+      if (result.state === this.pending?.state && attempt === this.attempt) {
         this.pending.stop();
         this.pending = null;
         this.signingIn = pending.account;
-        void this.finish(pending, result);
+        void this.finish(pending, result, attempt);
       }
     });
     const onFocus = () => {
@@ -227,19 +244,28 @@ export class WebAccountSource {
     this.pending = null;
   }
 
-  private async finish(pending: PendingSignIn, result: SignInResult): Promise<void> {
+  private async finish(pending: PendingSignIn, result: SignInResult, attempt: number): Promise<void> {
     const account = this.accounts.get(pending.account);
     if (!account || !result.code) {
-      this.fail(failureOf(pending.account, result));
+      if (attempt === this.attempt) {
+        this.fail(failureOf(pending.account, result));
+      }
       return;
     }
     try {
-      this.store.save(await account.exchange({ code: result.code, verifier: pending.verifier,
-        redirectUri: pending.redirectUri }));
+      const credential = await account.exchange({
+        code: result.code, verifier: pending.verifier, redirectUri: pending.redirectUri,
+      });
+      if (attempt !== this.attempt) {
+        return;
+      }
+      this.store.save(credential);
       this.signingIn = null;
       this.onChange();
     } catch (error) {
-      this.fail({ account: pending.account, reason: 'failed', message: (error as Error).message ?? String(error) });
+      if (attempt === this.attempt) {
+        this.fail({ account: pending.account, reason: 'failed', message: (error as Error).message ?? String(error) });
+      }
     }
   }
 
