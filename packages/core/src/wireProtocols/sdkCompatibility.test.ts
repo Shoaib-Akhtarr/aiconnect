@@ -368,3 +368,41 @@ test('a file given by id or of another type is refused', async () => {
     }],
   }), OpenAI.BadRequestError);
 });
+
+test('null tool_choice is ignored and unsupported object tool_choice returns 400', async () => {
+  const wallet = scriptedWallet(textReply('Chat ok'), textReply('Responses ok'), textReply('Named ok'));
+  const chatRes = await wallet.fetch('https://api.openai.com/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'x', messages: [{ role: 'user', content: 'Hi' }], tool_choice: null }),
+  });
+  assert.equal(chatRes.status, 200);
+  assert.equal(wallet.requests[0].options?.toolChoice, undefined);
+
+  const responsesRes = await wallet.fetch('https://api.openai.com/v1/responses', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'x', input: 'Hi', tool_choice: null }),
+  });
+  assert.equal(responsesRes.status, 200);
+  assert.equal(wallet.requests[1].options?.toolChoice, undefined);
+
+  const client = new OpenAI({ apiKey: 'aiwallet', fetch: wallet.fetch, maxRetries: 0 });
+  await client.chat.completions.create({
+    model: 'x',
+    messages: [{ role: 'user', content: 'Hi' }],
+    tool_choice: { type: 'function', function: { name: 'weather' } },
+  });
+  assert.deepEqual(wallet.requests[2].options?.toolChoice, { name: 'weather' });
+
+  const badChoice = await wallet.fetch('https://api.openai.com/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      model: 'x',
+      messages: [{ role: 'user', content: 'Hi' }],
+      tool_choice: { type: 'allowed_tools' },
+    }),
+  });
+  assert.equal(badChoice.status, 400);
+});
