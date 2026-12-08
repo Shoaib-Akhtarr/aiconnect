@@ -2,7 +2,8 @@
 // reads it, then holds what the page prepared for the model, or leaves the list when it is removed or
 // refused once read.
 
-import type { AttachmentKind, PreparedAttachment } from '@tensorpass/aiconnect/attachments';
+import { fitsQuestion } from '@tensorpass/aiconnect/attachments';
+import type { AttachmentKind, AttachmentPolicy, PreparedAttachment } from '@tensorpass/aiconnect/attachments';
 
 export interface AttachmentItem {
   id: string;
@@ -43,4 +44,45 @@ export function readyAttachments(items: AttachmentItem[]): PreparedAttachment[] 
 
 export function stillReading(items: AttachmentItem[]): boolean {
   return items.some((item) => item.prepared === null);
+}
+
+export type FinishAttachmentResult = 'ready' | 'overSize' | 'absent';
+
+// Synchronous tracker paired with React's reducer so concurrent file reads check each other's
+// prepared bytes and removals immediately, without waiting for a render effect.
+export interface AttachmentTracker {
+  current(): AttachmentItem[];
+  apply(action: AttachmentAction): void;
+  finish(id: string, prepared: PreparedAttachment, policy: AttachmentPolicy): FinishAttachmentResult;
+  fail(id: string): boolean;
+}
+
+export function createAttachmentTracker(onChange: (action: AttachmentAction) => void): AttachmentTracker {
+  let items: AttachmentItem[] = [];
+  const apply = (action: AttachmentAction) => {
+    items = attachmentList(items, action);
+    onChange(action);
+  };
+  return {
+    current: () => items,
+    apply,
+    finish(id, prepared, policy) {
+      if (!items.some((item) => item.id === id)) {
+        return 'absent';
+      }
+      if (!fitsQuestion(prepared.bytes, heldBytes(items, id), policy)) {
+        apply({ type: 'remove', id });
+        return 'overSize';
+      }
+      apply({ type: 'ready', id, prepared });
+      return 'ready';
+    },
+    fail(id) {
+      if (!items.some((item) => item.id === id)) {
+        return false;
+      }
+      apply({ type: 'remove', id });
+      return true;
+    },
+  };
 }
