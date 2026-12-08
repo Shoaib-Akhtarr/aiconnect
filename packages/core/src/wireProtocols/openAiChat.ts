@@ -11,7 +11,7 @@ import type { WalletRequestError } from '../walletProvider.ts';
 import type { EventWriter } from './eventStream.ts';
 import type { WalletAnswer } from './walletAnswer.ts';
 import {
-  EMPTY_PARAMETERS, errorType, filePart, parseToolArguments, toolNameOf, unsupported, userContent,
+  EMPTY_PARAMETERS, errorType, filePart, requestToolArguments, toolNameOf, unsupported, userContent,
 } from './wireProtocol.ts';
 import type { AnswerContext, WireProtocol, WireRequest } from './wireProtocol.ts';
 
@@ -48,7 +48,7 @@ interface WireFormat {
 interface ChatBody {
   messages?: WireMessage[];
   tools?: WireTool[];
-  tool_choice?: string | { function: { name: string } };
+  tool_choice?: string | { type?: string; function?: { name?: string } } | null;
   response_format?: WireFormat;
   max_tokens?: number;
   max_completion_tokens?: number;
@@ -92,7 +92,7 @@ function partsOf(content: WireMessage['content']): ContentPart[] {
 
 function assistantMessage(message: WireMessage, names: Map<string, string>): ChatMessage {
   const toolCalls: ToolCall[] = (message.tool_calls ?? []).map((call) => ({
-    id: call.id, name: call.function.name, arguments: parseToolArguments(call.function.arguments),
+    id: call.id, name: call.function.name, arguments: requestToolArguments(call.function.arguments),
   }));
   toolCalls.forEach((call) => names.set(call.id, call.name));
   return { role: 'assistant', content: textOf(partsOf(message.content)), ...(toolCalls.length ? { toolCalls } : {}) };
@@ -131,7 +131,16 @@ function readTools(tools?: WireTool[]): ToolDefinition[] | undefined {
 }
 
 function readToolChoice(choice: ChatBody['tool_choice']): ToolChoice | undefined {
-  return typeof choice === 'object' ? { name: choice.function.name } : choice as ToolChoice | undefined;
+  if (!choice) {
+    return undefined;
+  }
+  if (typeof choice !== 'object') {
+    return choice as ToolChoice;
+  }
+  if ((choice.type && choice.type !== 'function') || !choice.function?.name) {
+    throw unsupported(`a ${choice.type ?? 'nameless'} tool choice`);
+  }
+  return { name: choice.function.name };
 }
 
 function readFormat(format?: WireFormat): ResponseFormat | undefined {

@@ -85,12 +85,14 @@
   transform-origin: bottom left;
 }
 
-/* The full page AI mode: one column on the page's ground, the conversation in the middle. */
+/* The full page AI mode: one column on the page's ground, the conversation in the middle. It covers the whole
+   screen, so it sits above a panel or a popup of the same page that was opened before it, and under the
+   lightbox of its own images. */
 .aic-page {
   position: fixed;
   inset: var(--aic-viewport-top, 0px) 0 auto;
   height: var(--aic-viewport-height, 100%);
-  z-index: var(--aic-layer);
+  z-index: calc(var(--aic-layer) + 10);
   display: flex;
   justify-content: center;
   background: var(--aic-ground);
@@ -160,7 +162,10 @@
   letter-spacing: -0.03em;
 }
 
-.aic-page .aic-empty .aic-note {
+/* The connection step under the suggestions, whichever form it takes: the wallet's note alone, the card holding
+   the note and the sign ins, or the step of a sign in in progress. The page's empty conversation centres its
+   children, so the cap and the surface go on the step's outer element, and a note inside the card fills it. */
+.aic-page .aic-empty > :is(.aic-note, .aic-connect-card, .aic-web-step) {
   max-width: 460px;
   background: var(--aic-surface);
   box-shadow: var(--aic-m-raise);

@@ -6,18 +6,26 @@
 // envelopes, and checks the answer at each piece it streams: from the first piece that trips a guard,
 // the text stops reaching the page, the model's answer is cut, and the loop throws a `GuardStop`. The
 // pieces before that one already reached the page, and the visitor's browser holds the whole answer:
-// what must stay out of a visitor's reach is held back on the site's server (see `checkToolResult`).
+// what must stay out of a visitor's reach is held back on the site's server (see `checkToolResult`). An answer
+// that reached its token limit while it wrote tool calls runs none of them and ends with `answer_interrupted`,
+// as does an answer that ends without any text where the visitor expects one.
 
+import { appendAnswer } from './answerSteps.ts';
 import { GuardStop } from './guards/chatGuard.ts';
 import type { ChatGuard } from './guards/chatGuard.ts';
 import type { AnswerStop } from './guards/policy.ts';
-import type { AssistantMessage, ChatMessage, ProviderSession, ToolCall, ToolDefinition, ToolSource } from './types.ts';
+import type {
+  AssistantMessage, ChatMessage, ChatResponse, ProviderSession, ToolCall, ToolDefinition, ToolSource,
+} from './types.ts';
+import { WalletRequestError } from './walletProvider.ts';
 
 const DEFAULT_MAX_STEPS = 6;
 // The tool calls run for one answer of the model. The calls past it get a tool error.
 const DEFAULT_MAX_TOOL_CALLS = 8;
 const NOT_OFFERED = 'Tool error: this tool is not available';
 const TOO_MANY_CALLS = 'Tool error: too many tool calls in one answer';
+// The status of an answer that stopped in its middle, as a web account gives it (openAiCompatibleSession.ts).
+const INTERRUPTED_STATUS = 502;
 
 export interface ConversationHooks {
   onText?: (delta: string) => void;
@@ -40,6 +48,8 @@ export interface ConversationOptions extends ConversationHooks {
 // The answer's text as it streams, checked with everything streamed before it in the question.
 interface StreamWatch {
   onText: (delta: string) => void;
+  // A tool call the page is shown: the text after it opens a paragraph of its own.
+  toolCalled: () => void;
   stopped: () => AnswerStop | null;
 }
 
@@ -50,15 +60,20 @@ interface ConversationRun {
   watch?: StreamWatch;
 }
 
+// The text is joined as the page joins it, with `appendAnswer` and the same tool calls. Read end to end, a
+// step that ended on an address ran into the next one's first word, as `https://shop.example` and `Here`
+// read as the host `shop.examplehere`, and stopped an answer the guard allows.
 function watchStream(guard: ChatGuard, onText: ConversationHooks['onText'], cut: () => void): StreamWatch {
   let streamed = '';
+  let opensStep = false;
   let stop: AnswerStop | null = null;
   return {
     onText: (delta) => {
       if (stop) {
         return;
       }
-      streamed += delta;
+      streamed = appendAnswer(streamed, delta, opensStep);
+      opensStep = false;
       const verdict = guard.checkAnswer(streamed, true);
       if (!verdict.ok) {
         stop = verdict.reason;
@@ -66,6 +81,9 @@ function watchStream(guard: ChatGuard, onText: ConversationHooks['onText'], cut:
         return;
       }
       onText?.(delta);
+    },
+    toolCalled: () => {
+      opensStep = true;
     },
     stopped: () => stop,
   };
@@ -89,17 +107,17 @@ function startRun(options: ConversationOptions): ConversationRun {
   return { options, added: [], signal, watch: watchStream(guard, options.onText, () => cut.abort()) };
 }
 
-async function askModel(run: ConversationRun, tools?: ToolDefinition[]): Promise<AssistantMessage> {
+async function askModel(run: ConversationRun, tools?: ToolDefinition[]): Promise<ChatResponse> {
   const { options, signal, watch } = run;
   const messages = [...options.messages, ...run.added];
-  let message: AssistantMessage;
+  let response: ChatResponse;
   try {
-    ({ message } = await options.session.chat({
+    response = await options.session.chat({
       messages: options.guard ? options.guard.forModel(messages) : messages,
       tools,
       signal,
       onText: watch ? watch.onText : options.onText,
-    }));
+    });
   } catch (error) {
     const stop = watch?.stopped();
     throw stop ? new GuardStop('answer', stop) : error;
@@ -109,19 +127,63 @@ async function askModel(run: ConversationRun, tools?: ToolDefinition[]): Promise
     throw new GuardStop('answer', stop);
   }
   // A provider that answers in one piece streams nothing, so the whole answer is checked as well.
-  const verdict = options.guard?.checkAnswer(message.content);
+  const verdict = options.guard?.checkAnswer(response.message.content);
   if (verdict && !verdict.ok) {
     throw new GuardStop('answer', verdict.reason);
   }
-  return message;
+  return response;
 }
 
-async function runToolCall(tools: ToolSource, call: ToolCall, hooks: ConversationHooks): Promise<ChatMessage> {
+// An answer that stopped in its middle, which the visitor can ask again.
+function interrupted(message: string): WalletRequestError {
+  return new WalletRequestError(message, INTERRUPTED_STATUS, undefined, 'answer_interrupted');
+}
+
+// An answer that reached its token limit with tool calls was cut while it wrote them, so the arguments of the
+// last one at least are unfinished. None of its calls runs.
+function refuseCutToolCalls({ message, finishReason }: ChatResponse): void {
+  if (finishReason === 'length' && message.toolCalls?.length) {
+    throw interrupted('The answer reached its token limit in the middle of a tool call');
+  }
+}
+
+// An answer that ends without any text leaves the visitor a blank turn: the token limit cut it before its text,
+// as it cuts a reasoning model that spent its tokens thinking, or the provider's filter stopped it. A model that
+// ends normally once its tools ran may add nothing, since the site shows the tools' results. An answer the
+// visitor stopped ends as they asked.
+function refuseEmptyAnswer(run: ConversationRun, { message, finishReason }: ChatResponse): void {
+  if (message.content.trim() || run.options.signal?.aborted) {
+    return;
+  }
+  const toolsRan = run.added.some((added) => added.role === 'tool');
+  if (finishReason !== 'stop' || !toolsRan) {
+    throw interrupted(`The answer ended without any text, with the finish reason ${finishReason}`);
+  }
+}
+
+// The tool's answer, or the run's stop as soon as the visitor stops the answer. A source that ignores the
+// signal keeps its request running, and its late answer is dropped.
+function untilStopped<T>(work: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (!signal) {
+    return work;
+  }
+  return new Promise<T>((resolve, reject) => {
+    const stop = () => reject(signal.reason);
+    signal.addEventListener('abort', stop, { once: true });
+    work.then(resolve, reject).finally(() => signal.removeEventListener('abort', stop));
+  });
+}
+
+// Runs one call with the run's signal. A failing tool answers the model with a tool error, while a stopped
+// run ends the conversation, so Stop does not wait for a tool that hangs.
+async function runToolCall(tools: ToolSource, call: ToolCall, run: ConversationRun): Promise<ChatMessage> {
+  const { options: hooks, signal } = run;
   hooks.onToolCall?.(call);
   let content: string;
   try {
-    content = await tools.callTool(call.name, call.arguments);
+    content = await untilStopped(tools.callTool(call.name, call.arguments, { signal }), signal);
   } catch (error) {
+    signal?.throwIfAborted();
     content = `Tool error: ${error instanceof Error ? error.message : String(error)}`;
   }
   hooks.onToolResult?.(call, content);
@@ -160,7 +222,9 @@ async function answerToolCalls(run: ConversationRun, calls: ToolCall[], tools: O
       continue;
     }
     ran += 1;
-    const result = await runToolCall(tools.source, call, options);
+    // A refused call never reaches `onToolCall`, so the page opens no paragraph for it, and nor does the guard.
+    run.watch?.toolCalled();
+    const result = await runToolCall(tools.source, call, run);
     options.guard?.remember([result]);
     results.push(result);
   }
@@ -178,14 +242,19 @@ function concluding(message: AssistantMessage): AssistantMessage {
 export async function runConversation(options: ConversationOptions): Promise<ChatMessage[]> {
   const run = startRun(options);
   const { tools } = options;
-  const definitions = tools ? await tools.listTools() : undefined;
   const maxSteps = options.maxSteps ?? DEFAULT_MAX_STEPS;
+  // The catalog is read once, at the first step that offers tools. A run of one step never reads it, so
+  // a catalog that cannot be read does not stop an answer that could not have used it.
+  let catalog: Promise<ToolDefinition[]> | undefined;
 
   for (let step = 0; step < maxSteps; step += 1) {
     // The last step offers no tools, so the model has to conclude.
-    const offered = step < maxSteps - 1 ? definitions : undefined;
-    const message = await askModel(run, offered);
+    const offered = tools && step < maxSteps - 1 ? await (catalog ??= tools.listTools()) : undefined;
+    const response = await askModel(run, offered);
+    refuseCutToolCalls(response);
+    const { message } = response;
     if (!tools || !offered || !message.toolCalls?.length) {
+      refuseEmptyAnswer(run, response);
       run.added.push(concluding(message));
       return run.added;
     }

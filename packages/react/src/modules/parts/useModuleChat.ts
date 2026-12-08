@@ -45,7 +45,7 @@ function mcpTools(url: string): ToolSource {
         throw toolsFailed(error);
       }
     },
-    callTool: async (name, args) => (await connected()).callTool(name, args),
+    callTool: async (name, args, options) => (await connected()).callTool(name, args, options),
   };
 }
 
@@ -129,21 +129,11 @@ export function useModuleChat({ system, tools, mcp, guards }: ModuleChatOptions)
   const toolSource = useMemo(() => tools ?? (mcp ? mcpTools(mcp) : undefined), [tools, mcp]);
   const chat = useAiChat({ system, tools: toolSource, guards });
   const { pendingQuestion, ask, forget } = usePendingQuestion(chat.send);
-  // The turns the visitor stopped, by their place in the conversation.
-  const [stopped, setStopped] = useState<number[]>([]);
-  const { turns, stop: stopChat, reset: resetChat, busy, dropFailedTurn } = chat;
-
-  const stop = useCallback(() => {
-    if (busy) {
-      setStopped((current) => [...current, turns.length - 1]);
-    }
-    stopChat();
-  }, [busy, turns.length, stopChat]);
+  const { turns, reset: resetChat, dropFailedTurn } = chat;
 
   const reset = useCallback(() => {
     resetChat();
     forget();
-    setStopped([]);
   }, [resetChat, forget]);
   useResetOnSignOut(reset);
 
@@ -156,7 +146,7 @@ export function useModuleChat({ system, tools, mcp, guards }: ModuleChatOptions)
     }
   }, [turns, ask, dropFailedTurn]);
 
-  return { ...chat, ask, stop, reset, retry, pendingQuestion, stopped };
+  return { ...chat, ask, reset, retry, pendingQuestion };
 }
 
 export type ModuleChat = ReturnType<typeof useModuleChat>;

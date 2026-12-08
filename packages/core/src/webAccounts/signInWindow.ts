@@ -20,6 +20,8 @@ const RESULT_KEY = 'aiconnect:sign-in-result';
 const MESSAGE_TYPE = 'aiconnect:sign-in';
 // The state of the sign in whose popup is open, in localStorage, which the popup shares with its opener.
 const WINDOW_MARK = 'aiconnect:sign-in-window';
+// How long a sign in waits for its answer before it expires.
+export const SIGN_IN_WAIT_MS = 10 * 60_000;
 // The sign in a page left for the provider's page in place of a popup, in sessionStorage.
 const REDIRECT_KEY = 'aiconnect:sign-in';
 // The parameters a callback adds to the page's address, removed once the sign in is read. `aiconnect_state`
@@ -91,19 +93,39 @@ export function openSignInWindow(): Window | null {
   return window.open('', WINDOW_NAME, WINDOW_FEATURES);
 }
 
+export interface WindowMark {
+  state: string;
+  account: WebAccountId;
+  expiresAt: number;
+}
+
+export interface AnswerOptions {
+  // Whether the sign in takes an answer that carries no `state`, which only OpenRouter sends.
+  allowStateless?: boolean;
+}
+
 // The answer of the sign in that expects `state`, when the page's address carries it. TensorPass returns
-// the state with the code or the error. OpenRouter may come back with its code or its error alone, as it
-// did on 16 November 2026; such an answer is taken while this origin waits for a sign in, since only the
-// verifier the page holds trades a code.
-export function answerIn(address: string, state: string): SignInResult | null {
+// the state with the code or the error. OpenRouter's docs leave the state out of a refusal only, yet its
+// code came back alone on 16 November 2026, as the demo's end to end test plays it. Such an answer is taken
+// only while an OpenRouter sign in marked less than SIGN_IN_WAIT_MS ago waits, since only its verifier
+// trades a code.
+export function answerIn(address: string, state: string, options: AnswerOptions = {}): SignInResult | null {
   const params = new URL(address).searchParams;
   const code = params.get('code');
   const error = params.get('error');
   const returned = params.get('state');
-  if ((returned === state || !returned) && (code || error)) {
+  const matched = returned === state || (!returned && Boolean(options.allowStateless));
+  if (matched && (code || error)) {
     return { state, ...(code ? { code } : {}), ...(error ? { error } : {}) };
   }
   return null;
+}
+
+export function pendingAnswer(
+  address: string,
+  pending: { state: string; account: WebAccountId } | null,
+): SignInResult | null {
+  return pending ? answerIn(address, pending.state, { allowStateless: pending.account === 'openrouter' }) : null;
 }
 
 function isResult(data: unknown): data is SignInResult & { type: string } {
@@ -111,17 +133,42 @@ function isResult(data: unknown): data is SignInResult & { type: string } {
   return message?.type === MESSAGE_TYPE && typeof message.state === 'string';
 }
 
-export function markWindow(state: string | null): void {
-  attempt(() => (state ? localStorage.setItem(WINDOW_MARK, state) : localStorage.removeItem(WINDOW_MARK)));
+// A sign in's entry in a storage, kept with the time it expires. The storage is reached inside `attempt`,
+// since reading `localStorage` itself throws where the browser blocks it.
+function keepEntry(storage: () => Storage, key: string, entry: object, now: number): void {
+  attempt(() => storage().setItem(key, JSON.stringify({ ...entry, expiresAt: now + SIGN_IN_WAIT_MS })));
 }
 
-// The state of the sign in whose popup is open, as its opener marked it.
-export function windowMark(): string | null {
-  return attempt(() => localStorage.getItem(WINDOW_MARK)) ?? null;
+// The entry under `key` while it is fresh. An expired or unreadable entry, or one an earlier release kept
+// without its expiry, is removed, so an abandoned sign in takes no answer of a later address.
+function freshEntry<T extends { state: string }>(storage: () => Storage, key: string, now: number): T | null {
+  const raw = attempt(() => storage().getItem(key));
+  const entry = raw ? attempt(() => JSON.parse(raw) as (Partial<T> & { expiresAt?: unknown }) | null) : null;
+  if (typeof entry?.state === 'string' && typeof entry.expiresAt === 'number' && entry.expiresAt > now) {
+    return entry as T;
+  }
+  if (raw) {
+    attempt(() => storage().removeItem(key));
+  }
+  return null;
 }
 
-// In the popup: hands the answer to the page that opened it, by each way, then closes.
+export function markWindow(mark: { state: string; account: WebAccountId } | null, now: number = Date.now()): void {
+  if (mark) {
+    keepEntry(() => localStorage, WINDOW_MARK, { state: mark.state, account: mark.account }, now);
+  } else {
+    attempt(() => localStorage.removeItem(WINDOW_MARK));
+  }
+}
+
+// The popup sign in this origin marked less than SIGN_IN_WAIT_MS ago, if any.
+export function windowMark(now: number = Date.now()): WindowMark | null {
+  return freshEntry<WindowMark>(() => localStorage, WINDOW_MARK, now);
+}
+
+// In the popup: clears the window mark, hands the answer to the page that opened it, by each way, then closes.
 export function returnToOpener(result: SignInResult): void {
+  markWindow(null);
   const message = { type: MESSAGE_TYPE, ...result };
   attempt(() => window.opener?.postMessage(message, location.origin));
   if (typeof BroadcastChannel === 'function') {
@@ -165,19 +212,15 @@ export function listenForResult(state: string, onResult: (result: SignInResult) 
   };
 }
 
-export function keepForRedirect(pending: PendingSignIn): void {
-  attempt(() => sessionStorage.setItem(REDIRECT_KEY, JSON.stringify(pending)));
+export function keepForRedirect(pending: PendingSignIn, now: number = Date.now()): void {
+  keepEntry(() => sessionStorage, REDIRECT_KEY, pending, now);
 }
 
-// The sign in this tab left for the provider's page, if any.
-export function redirectedSignIn(): PendingSignIn | null {
-  const raw = attempt(() => sessionStorage.getItem(REDIRECT_KEY));
-  if (!raw) {
-    return null;
-  }
-  const pending = attempt(() => JSON.parse(raw) as PendingSignIn);
-  const complete = pending && typeof pending.state === 'string' && typeof pending.verifier === 'string';
-  return complete ? { ...pending, returnTo: pending.returnTo ?? pending.redirectUri } : null;
+// The sign in this tab left for the provider's page less than SIGN_IN_WAIT_MS ago, if any. A visitor who
+// came back without signing in leaves it behind until it expires.
+export function redirectedSignIn(now: number = Date.now()): PendingSignIn | null {
+  const pending = freshEntry<PendingSignIn>(() => sessionStorage, REDIRECT_KEY, now);
+  return typeof pending?.verifier === 'string' ? pending : null;
 }
 
 export function forgetRedirected(): void {
@@ -187,8 +230,7 @@ export function forgetRedirected(): void {
 // Whether the page is the return of a sign in this origin started, in a popup or in the tab: the loader
 // then loads the client at once, since the sign in waits for it.
 export function isSignInReturn(address: string): boolean {
-  const state = windowMark() ?? redirectedSignIn()?.state;
-  return Boolean(state && answerIn(address, state));
+  return Boolean(pendingAnswer(address, windowMark()) ?? pendingAnswer(address, redirectedSignIn()));
 }
 
 // Takes the callback's parameters out of the address bar, leaving the page where it was.
