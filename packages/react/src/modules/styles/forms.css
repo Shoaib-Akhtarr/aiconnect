@@ -160,10 +160,17 @@
   letter-spacing: -0.03em;
 }
 
-.aic-page .aic-empty .aic-note {
+.aic-page .aic-empty .aic-note,
+.aic-page .aic-empty .aic-connect-card,
+.aic-page .aic-empty .aic-web-step[data-placement='note'] {
   max-width: 460px;
   background: var(--aic-surface);
   box-shadow: var(--aic-m-raise);
+}
+
+.aic-page .aic-empty .aic-connect-card > .aic-note {
+  max-width: none;
+  box-shadow: none;
 }
 
 .aic-page .aic-suggestions {
